@@ -120,14 +120,6 @@ export function DailyCuttingEntryView({
   onUpdatePackingQty,
   onSetRunningStyle,
 }: DailyCuttingEntryViewProps) {
-  const hasSavedLinksInitial =
-    Boolean((cuttingSheetSync.sheetUrl || '').trim()) ||
-    Boolean((cuttingSheetSync.outputSheetUrl || '').trim()) ||
-    Boolean((cuttingSheetSync.packingSheetUrl || '').trim()) ||
-    ALLOWED_FACTORIES.some((fac) => Boolean((cuttingSheetSync.factoryUrls?.[fac] || '').trim())) ||
-    ALLOWED_FACTORIES.some((fac) => Boolean((cuttingSheetSync.outputFactoryUrls?.[fac] || '').trim())) ||
-    ALLOWED_FACTORIES.some((fac) => Boolean((cuttingSheetSync.packingFactoryUrls?.[fac] || '').trim()));
-
   // Online Cutting, Output & Packing Sheet Sync draft state
   const [sheetEnabled, setSheetEnabled] = useState(cuttingSheetSync.enabled);
   const [sheetUrlInput, setSheetUrlInput] = useState(cuttingSheetSync.sheetUrl);
@@ -149,13 +141,7 @@ export function DailyCuttingEntryView({
   const [syncModeInput, setSyncModeInput] = useState<CuttingSheetSyncMode>(
     cuttingSheetSync.syncMode
   );
-  const [intervalInput, setIntervalInput] = useState<number>(
-    !hasSavedLinksInitial &&
-      cuttingSheetSync.intervalMinutes === 60 &&
-      !cuttingSheetSync.lastCheckedAtIso
-      ? 5
-      : cuttingSheetSync.intervalMinutes || 5
-  );
+  const [intervalInput, setIntervalInput] = useState<number>(1440);
   const [showMainUrl, setShowMainUrl] = useState<boolean>(() =>
     Boolean(cuttingSheetSync.sheetUrl.trim())
   );
@@ -199,7 +185,7 @@ export function DailyCuttingEntryView({
     packingSheetUrl: cuttingSheetSync.packingSheetUrl || '',
     packingFactoryUrls: { ...(cuttingSheetSync.packingFactoryUrls || {}) } as FactorySheetUrlMap,
     syncMode: cuttingSheetSync.syncMode,
-    intervalMinutes: cuttingSheetSync.intervalMinutes || 5,
+    intervalMinutes: cuttingSheetSync.intervalMinutes || 1440,
   });
 
   useEffect(() => {
@@ -293,7 +279,7 @@ export function DailyCuttingEntryView({
     if (cuttingSheetSync.syncMode !== prev.syncMode) {
       setSyncModeInput((cur) => (cur === prev.syncMode ? cuttingSheetSync.syncMode : cur));
     }
-    const nextInterval = cuttingSheetSync.intervalMinutes || 5;
+    const nextInterval = cuttingSheetSync.intervalMinutes || 1440;
     if (nextInterval !== prev.intervalMinutes) {
       setIntervalInput((cur) => (cur === prev.intervalMinutes ? nextInterval : cur));
     }
@@ -1035,8 +1021,8 @@ export function DailyCuttingEntryView({
             <span className="text-[11px] text-slate-400">
               {savedLinksList.length > 0
                 ? cuttingSheetSync.enabled
-                  ? `Auto-checking every ${cuttingSheetSync.intervalMinutes || 5} min · Any sheet edit updates automatically`
-                  : 'Auto-sync paused (links remain safely stored)'
+                  ? 'Auto-Sync: Daily (1x/day · 02:00 UTC) + click Sync Now anytime'
+                  : 'Daily auto-sync paused (links remain safely stored for manual Sync Now)'
                 : 'Add your sheet links once below — never needs re-entry'}
             </span>
           </div>
@@ -1249,7 +1235,7 @@ export function DailyCuttingEntryView({
               </label>
               <select
                 id="sheet-sync-interval"
-                value={intervalInput}
+                value={1440}
                 onChange={(e) => setIntervalInput(Number(e.target.value))}
                 className="h-9 px-3 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
               >
@@ -1543,20 +1529,22 @@ export function DailyCuttingEntryView({
               >
                 <span
                   className={`w-2 h-2 rounded-full ${
-                    isAutoSyncOn ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
+                    isAutoSyncOn ? 'bg-emerald-400' : 'bg-slate-500'
                   }`}
                 />
-                {isAutoSyncOn ? 'Auto-Sync ON (45s Live Check)' : 'Auto-Sync OFF'}
+                {isAutoSyncOn ? 'Auto-Sync: Daily (1x/day)' : 'Auto-Sync: OFF'}
               </span>
 
               <span className="inline-flex items-center gap-1.5">
-                {cuttingSheetSync.lastStatus === 'Error' ? (
+                {cuttingSheetSync.lastStatus === 'Error' && syncNotice && !syncNotice.ok ? (
                   <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 ) : (
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 )}
                 <span className="text-slate-300">Status:</span>
-                <span className="font-semibold text-white">{cuttingSheetSync.lastStatus}</span>
+                <span className="font-semibold text-white">
+                  {cuttingSheetSync.lastStatus === 'Error' && !syncNotice ? 'Ready' : cuttingSheetSync.lastStatus}
+                </span>
               </span>
 
               <span className="text-slate-300">
@@ -1813,16 +1801,14 @@ export function DailyCuttingEntryView({
           </span>
         </div>
 
-        {(syncNotice || cuttingSheetSync.lastMessage) && (
+        {(syncNotice || (cuttingSheetSync.lastStatus === 'Success' && cuttingSheetSync.lastMessage)) && (
           <div
             className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
               syncNotice
                 ? syncNotice.ok
                   ? 'bg-emerald-950/60 border-emerald-700/70 text-emerald-200'
                   : 'bg-red-950/60 border-red-700/70 text-red-200'
-                : cuttingSheetSync.lastStatus === 'Error'
-                  ? 'bg-amber-950/50 border-amber-700/60 text-amber-200'
-                  : 'bg-slate-900/70 border-slate-700 text-slate-200'
+                : 'bg-slate-900/70 border-slate-700 text-slate-200'
             }`}
           >
             <span>{syncNotice ? syncNotice.text : cuttingSheetSync.lastMessage}</span>

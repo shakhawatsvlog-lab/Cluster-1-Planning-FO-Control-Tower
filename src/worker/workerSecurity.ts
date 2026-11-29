@@ -444,7 +444,13 @@ export function applyCorsAndSecurityHeaders(
     headers.set('Vary', 'Origin');
     headers.set('Access-Control-Allow-Credentials', 'true');
     headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    headers.set('Access-Control-Allow-Headers', 'Content-Type, X-Admin-Token');
+    headers.set(
+      'Access-Control-Allow-Headers',
+      'Content-Type, X-Admin-Token, Authorization, X-Webhook-Secret, Cache-Control, Pragma'
+    );
+    if (request.method.toUpperCase() === 'OPTIONS') {
+      headers.set('Access-Control-Max-Age', '86400');
+    }
     return { corsAllowed: true };
   }
   return { corsAllowed: false };

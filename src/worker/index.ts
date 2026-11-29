@@ -292,6 +292,27 @@ export async function handleWorkerFetch(
   request: Request,
   env: WorkerEnv
 ): Promise<Response> {
+  try {
+    return await routeWorkerRequest(request, env);
+  } catch (error) {
+    console.error('Unhandled Worker fetch error:', error);
+    return jsonResponse(
+      request,
+      env,
+      {
+        ok: false,
+        error: toSafeClientErrorWorker(error, 'Server temporarily unavailable. Please try again.'),
+      },
+      500,
+      { 'Cache-Control': 'no-store' }
+    );
+  }
+}
+
+async function routeWorkerRequest(
+  request: Request,
+  env: WorkerEnv
+): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method.toUpperCase();
@@ -2244,14 +2265,28 @@ export async function handleWorkerFetch(
   }
 
   if (method === 'GET' && path === '/api/production-data') {
-    const rawFactory = (url.searchParams.get('factory') || '').trim();
-    const factory = ALLOWED_FACTORIES.includes(rawFactory as FactoryName)
-      ? (rawFactory as FactoryName)
-      : null;
-    const rawDate = (url.searchParams.get('date') || '').trim();
-    const dateIso = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : null;
-    const payload = await getProductionDataStateD1(env, { factory, dateIso });
-    return jsonResponse(request, env, payload, 200, { 'Cache-Control': 'no-store' });
+    try {
+      const rawFactory = (url.searchParams.get('factory') || '').trim();
+      const factory = ALLOWED_FACTORIES.includes(rawFactory as FactoryName)
+        ? (rawFactory as FactoryName)
+        : null;
+      const rawDate = (url.searchParams.get('date') || '').trim();
+      const dateIso = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : null;
+      const payload = await getProductionDataStateD1(env, { factory, dateIso });
+      return jsonResponse(request, env, payload, 200, { 'Cache-Control': 'no-store' });
+    } catch (error) {
+      console.error('GET /api/production-data error:', error);
+      return jsonResponse(
+        request,
+        env,
+        {
+          ok: false,
+          error: toSafeClientErrorWorker(error, 'Failed to load synced production data.'),
+        },
+        500,
+        { 'Cache-Control': 'no-store' }
+      );
+    }
   }
 
   if (method === 'POST' && path === '/api/sync-production') {
@@ -2862,8 +2897,12 @@ export async function handleWorkerScheduled(
 ): Promise<void> {
   ctx.waitUntil(
     Promise.allSettled([
-      runScheduledCuttingSheetCheckWorker(env),
-      runScheduledReminderCheckWorker(env),
+      runScheduledCuttingSheetCheckWorker(env).catch((err) => {
+        console.error('Scheduled daily cutting sheet sync error:', err);
+      }),
+      runScheduledReminderCheckWorker(env).catch((err) => {
+        console.error('Scheduled reminder check error:', err);
+      }),
     ])
   );
 }

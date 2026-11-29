@@ -40,6 +40,7 @@ export interface CuttingSheetSyncDeps {
   }) => Promise<PersistedWorkspaceData> | PersistedWorkspaceData;
   assertUrlSafe: (url: string) => Promise<unknown>;
   maxUploadBytes?: number;
+  preferCsv?: boolean;
 }
 
 const MONTH_MAP: Record<string, number> = {
@@ -58,7 +59,7 @@ const MONTH_MAP: Record<string, number> = {
   dec: 11,
 };
 
-export function resolveSheetCsvUrl(rawUrl: string): string {
+export function resolveSheetCsvUrl(rawUrl: string, preferCsv = false): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
 
@@ -97,10 +98,11 @@ export function resolveSheetCsvUrl(rawUrl: string): string {
     const exportUrl = new URL(
       `https://docs.google.com/spreadsheets/d/${spreadsheetId}/export`
     );
-    // If a specific non-zero tab gid is targeted, export that tab as CSV; otherwise export full .xlsx workbook so all tabs (Cutting + Packing + PG#) are included
-    if (gid && gid !== '0') {
+    // In Cloudflare Worker (preferCsv = true), always export lightweight CSV to avoid heavy XLSX zip/XML CPU usage.
+    // Otherwise: if a specific non-zero tab gid is targeted, export CSV; else export .xlsx workbook so all tabs are included.
+    if (preferCsv || (gid && gid !== '0')) {
       exportUrl.searchParams.set('format', 'csv');
-      exportUrl.searchParams.set('gid', gid);
+      if (gid) exportUrl.searchParams.set('gid', gid);
     } else {
       exportUrl.searchParams.set('format', 'xlsx');
     }
@@ -332,6 +334,56 @@ function buildProductionRowKey(
   return `${dateIso}_${line}_${style}_${po}`;
 }
 
+function fastFnvHash24(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  let h3 = 0x85ebca6b;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+    h3 ^= c ^ (i >>> 2);
+    h3 = Math.imul(h3, 0x01000193);
+  }
+  return (
+    (h1 >>> 0).toString(16).padStart(8, '0') +
+    (h2 >>> 0).toString(16).padStart(8, '0') +
+    (h3 >>> 0).toString(16).padStart(8, '0')
+  );
+}
+
+function fastBufferHashHex(
+  prefix: string,
+  parts: Array<{ tag: string; buffer: Uint8Array }>
+): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const mixStr = (s: string) => {
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= c + i;
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+  };
+  mixStr(prefix);
+  for (const part of parts) {
+    mixStr(part.tag);
+    const buf = part.buffer;
+    for (let i = 0; i < buf.length; i++) {
+      const b = buf[i];
+      h1 ^= b;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= b ^ (i & 0xff);
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+  }
+  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+}
+
 function computeProductionRowHash(row: {
   key: string;
   dateIso: string;
@@ -344,24 +396,8 @@ function computeProductionRowHash(row: {
   outputQty: number | null;
   packingQty: number | null;
 }): string {
-  return crypto
-    .createHash('sha256')
-    .update(
-      JSON.stringify([
-        row.key,
-        row.dateIso,
-        row.factory,
-        row.line,
-        row.style,
-        row.po,
-        row.pgNumber,
-        row.cuttingQty,
-        row.outputQty,
-        row.packingQty,
-      ])
-    )
-    .digest('hex')
-    .slice(0, 24);
+  const canonical = `${row.key}|${row.dateIso}|${row.factory}|${row.line}|${row.style}|${row.po}|${row.pgNumber}|${row.cuttingQty ?? ''}|${row.outputQty ?? ''}|${row.packingQty ?? ''}`;
+  return fastFnvHash24(canonical);
 }
 
 function mergeProductionRowsList(
@@ -495,26 +531,79 @@ function recordMatchesLineToken(recordLine: string, sheetTokens: string[]): 'exa
   return 'none';
 }
 
+interface RecordLookupIndex {
+  byPg: Map<string, PlanningRecord[]>;
+  byFactoryPg: Map<string, PlanningRecord[]>;
+  byFactory: Map<FactoryName, PlanningRecord[]>;
+  byId: Map<string, PlanningRecord>;
+}
+
+function buildRecordLookupIndex(records: PlanningRecord[]): RecordLookupIndex {
+  const byPg = new Map<string, PlanningRecord[]>();
+  const byFactoryPg = new Map<string, PlanningRecord[]>();
+  const byFactory = new Map<FactoryName, PlanningRecord[]>();
+  const byId = new Map<string, PlanningRecord>();
+
+  for (const r of records) {
+    byId.set(r.id, r);
+    const pgUpper = r.pgNumber.toUpperCase();
+    if (pgUpper) {
+      let pgList = byPg.get(pgUpper);
+      if (!pgList) {
+        pgList = [];
+        byPg.set(pgUpper, pgList);
+      }
+      pgList.push(r);
+
+      const facPgKey = `${r.factory}::${pgUpper}`;
+      let facPgList = byFactoryPg.get(facPgKey);
+      if (!facPgList) {
+        facPgList = [];
+        byFactoryPg.set(facPgKey, facPgList);
+      }
+      facPgList.push(r);
+    }
+
+    let facList = byFactory.get(r.factory);
+    if (!facList) {
+      facList = [];
+      byFactory.set(r.factory, facList);
+    }
+    facList.push(r);
+  }
+
+  return { byPg, byFactoryPg, byFactory, byId };
+}
+
 function findAllMatchingRecordsForPg(
   records: PlanningRecord[],
   factory: FactoryName | null,
   pgNumber: string | null,
   lineRaw: string | null,
-  extraCodes: string[] = []
+  extraCodes: string[] = [],
+  index?: RecordLookupIndex
 ): PlanningRecord[] {
   let candidates: PlanningRecord[] = [];
 
   if (pgNumber) {
-    candidates = records.filter((r) => {
-      if (r.pgNumber.toUpperCase() !== pgNumber.toUpperCase()) return false;
-      if (factory && r.factory !== factory) return false;
-      return true;
-    });
+    const pgUpper = pgNumber.toUpperCase();
+    if (index) {
+      candidates = factory
+        ? index.byFactoryPg.get(`${factory}::${pgUpper}`) ?? []
+        : index.byPg.get(pgUpper) ?? [];
+    } else {
+      candidates = records.filter((r) => {
+        if (r.pgNumber.toUpperCase() !== pgUpper) return false;
+        if (factory && r.factory !== factory) return false;
+        return true;
+      });
+    }
   }
 
   // Fallback: match by style code tokens (e.g. CS440P, CS440LSP, TLCS440P, or PG digits inside style)
   if (candidates.length === 0 && extraCodes.length > 0) {
-    candidates = records.filter((r) => {
+    const pool = factory && index ? index.byFactory.get(factory) ?? [] : records;
+    candidates = pool.filter((r) => {
       if (factory && r.factory !== factory) return false;
       const upperStyle = r.style.toUpperCase();
       return extraCodes.some((code) => upperStyle.includes(code));
@@ -546,9 +635,10 @@ function findAllRecordsForPgAcrossLines(
   records: PlanningRecord[],
   factory: FactoryName | null,
   pgNumber: string | null,
-  extraCodes: string[] = []
+  extraCodes: string[] = [],
+  index?: RecordLookupIndex
 ): PlanningRecord[] {
-  return findAllMatchingRecordsForPg(records, factory, pgNumber, null, extraCodes);
+  return findAllMatchingRecordsForPg(records, factory, pgNumber, null, extraCodes, index);
 }
 
 function pickMatchingRecord(
@@ -594,6 +684,7 @@ export function parseSheetRowsMatrix(params: {
   defaultFactory?: FactoryName | null;
   sheetLabel?: string;
   sheetRole?: SheetSyncRole;
+  recordIndex?: RecordLookupIndex;
 }): ParsedSheetResult {
   const {
     rows,
@@ -604,6 +695,7 @@ export function parseSheetRowsMatrix(params: {
     sheetLabel,
     sheetRole = 'cutting',
   } = params;
+  const recordIndex = params.recordIndex ?? buildRecordLookupIndex(records);
   const isPackingOnlyRole = sheetRole === 'packing';
   const isOutputOnlyRole = sheetRole === 'output';
   const isMetricOnlyRole = isPackingOnlyRole || isOutputOnlyRole;
@@ -1255,7 +1347,8 @@ export function parseSheetRowsMatrix(params: {
       factory,
       pgNumber,
       lineRawForMatch,
-      extraCodes
+      extraCodes,
+      recordIndex
     );
     const primaryRecord =
       allMatched.find((rec) => rec.isManualRunning && rec.orderStatus !== 'Order Closed') ??
@@ -1279,7 +1372,7 @@ export function parseSheetRowsMatrix(params: {
     );
     const updateTargets =
       isPgSummarySheet || !lineRawForMatch
-        ? findAllRecordsForPgAcrossLines(records, factory, pgNumber, extraCodes)
+        ? findAllRecordsForPgAcrossLines(records, factory, pgNumber, extraCodes, recordIndex)
         : allMatched;
 
     let grp = groupedByPrimaryId.get(primaryRecord.id);
@@ -1564,6 +1657,7 @@ export function parseOnlineCuttingSheetCsv(params: {
   syncMode: CuttingSheetSyncMode;
   defaultFactory?: FactoryName;
   sheetRole?: SheetSyncRole;
+  recordIndex?: RecordLookupIndex;
 }): ParsedSheetResult {
   const rows = splitSheetTextRows(params.csvText);
   return parseSheetRowsMatrix({
@@ -1573,6 +1667,7 @@ export function parseOnlineCuttingSheetCsv(params: {
     syncMode: params.syncMode,
     defaultFactory: params.defaultFactory ?? null,
     sheetRole: params.sheetRole ?? 'cutting',
+    recordIndex: params.recordIndex,
   });
 }
 
@@ -1616,8 +1711,7 @@ function extractExcelCellString(rawValue: ExcelJS.CellValue): string {
 function worksheetToStringMatrix(ws: ExcelJS.Worksheet, maxCols = 40): string[][] {
   const colCount = Math.min(Math.max(ws.actualColumnCount || ws.columnCount || 1, 1), maxCols);
   const rows: string[][] = [];
-  for (let r = 1; r <= ws.rowCount; r++) {
-    const row = ws.getRow(r);
+  ws.eachRow({ includeEmpty: false }, (row) => {
     const cells: string[] = [];
     let hasValue = false;
     for (let c = 1; c <= colCount; c++) {
@@ -1628,7 +1722,7 @@ function worksheetToStringMatrix(ws: ExcelJS.Worksheet, maxCols = 40): string[][
     if (hasValue) {
       rows.push(cells);
     }
-  }
+  });
   return rows;
 }
 
@@ -1649,6 +1743,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
     sourceLabel,
     sheetRole = 'cutting',
   } = params;
+  const recordIndex = buildRecordLookupIndex(records);
   const isPackingOnlyRole = sheetRole === 'packing';
   const isOutputOnlyRole = sheetRole === 'output';
   const isMetricOnlyRole = isPackingOnlyRole || isOutputOnlyRole;
@@ -1815,8 +1910,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
     let packIsCumulative = false;
     let dailyTargetColIdx = -1;
 
-    for (let r = 1; r <= ws.rowCount; r++) {
-      const row = ws.getRow(r);
+    ws.eachRow({ includeEmpty: false }, (row, r) => {
       const maxC = Math.min(Math.max(ws.columnCount, 8), 16);
       const cellTexts: string[] = [];
       for (let c = 1; c <= maxC; c++) {
@@ -1960,7 +2054,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
           }
         }
       }
-    }
+    });
 
     const isPgTab =
       Boolean(pgFromMeta || pgFromTabName) &&
@@ -1997,12 +2091,12 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
         const nowProdIso = new Date().toISOString();
         const normTabLine = normalizeIdentifierString(lineFromMeta || '');
         const normTabStyle = normalizeIdentifierString(styleFromMeta || '');
-        for (let r = dailyHeaderRow + 1; r <= ws.rowCount; r++) {
-          const row = ws.getRow(r);
+        ws.eachRow({ includeEmpty: false }, (row, r) => {
+          if (r <= dailyHeaderRow) return;
           const dateStr = extractExcelCellString(row.getCell(dateColIdx).value);
-          if (isSummaryOrArtifactText(dateStr)) continue;
+          if (isSummaryOrArtifactText(dateStr)) return;
           const dateIso = parseFlexibleSheetDate(dateStr, fallbackYear);
-          if (!dateIso) continue;
+          if (!dateIso) return;
 
           if (!isMetricOnlyRole && dailyTargetColIdx !== -1) {
             const tRowVal = parseNumericCell(
@@ -2133,7 +2227,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
               rowHash: computeProductionRowHash(baseProd),
             });
           }
-        }
+        });
       }
 
       const finalOrderQty = isMetricOnlyRole ? null : poTtlQty ?? (poSumQty > 0 ? poSumQty : null);
@@ -2181,7 +2275,8 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
         inferredFactory,
         pgNumber,
         lineFromMeta,
-        extraCodes
+        extraCodes,
+        recordIndex
       );
       const primaryRecord =
         allMatched.find((rec) => rec.isManualRunning && rec.orderStatus !== 'Order Closed') ??
@@ -2214,7 +2309,8 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
           records,
           inferredFactory,
           pgNumber,
-          extraCodes
+          extraCodes,
+          recordIndex
         );
         const targetRecs = allPgMatched.length > 0 ? allPgMatched : allMatched;
         const existingPatch = recordPatchMap.get(primaryRecord.id);
@@ -2290,6 +2386,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
           : isPackingOnlyRole || isExplicitPackingTab
             ? 'packing'
             : 'cutting',
+        recordIndex,
       });
       fallbackLayout = parsed.detectedLayout;
 
@@ -2374,7 +2471,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
 
       for (const entry of parsed.entries) {
         if (isSummaryFallback && handledPgRecords.has(entry.recordId)) continue;
-        const matchedRecord = records.find((r) => r.id === entry.recordId);
+        const matchedRecord = recordIndex.byId.get(entry.recordId);
         if (!matchedRecord) continue;
         const existing = latestEntryByRecord.get(entry.recordId);
         if (!existing || entry.dateIso > existing.dateIso) {
@@ -2636,8 +2733,13 @@ async function fetchSheetPayloadOnce(targetUrl: string, assertUrlSafe: (url: str
   }
 }
 
-async function fetchSheetPayload(rawUrl: string, assertUrlSafe: (url: string) => Promise<unknown>, maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES): Promise<FetchedSheetPayload> {
-  const resolvedUrl = resolveSheetCsvUrl(rawUrl);
+async function fetchSheetPayload(
+  rawUrl: string,
+  assertUrlSafe: (url: string) => Promise<unknown>,
+  maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES,
+  preferCsv = false
+): Promise<FetchedSheetPayload> {
+  const resolvedUrl = resolveSheetCsvUrl(rawUrl, preferCsv);
   try {
     return await fetchSheetPayloadOnce(resolvedUrl, assertUrlSafe, maxUploadBytes);
   } catch (err) {
@@ -2786,7 +2888,12 @@ export async function runCuttingSheetSyncCore(params: {
 
   for (const src of sources) {
     try {
-      const fetched = await fetchSheetPayload(src.url, deps.assertUrlSafe, maxUploadBytes);
+      const fetched = await fetchSheetPayload(
+        src.url,
+        deps.assertUrlSafe,
+        maxUploadBytes,
+        Boolean(deps.preferCsv)
+      );
       fetchedPayloads.push({ ...src, fetched });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to fetch online sheet.';
@@ -2837,13 +2944,24 @@ export async function runCuttingSheetSyncCore(params: {
     };
   }
 
-  const hashObj = crypto.createHash('sha256').update(`${cfg.syncMode}::`);
-  for (const p of fetchedPayloads) {
-    hashObj.update(`${p.sheetRole}:${p.label}:${p.url}:`);
-    hashObj.update(p.fetched.buffer);
-    hashObj.update('\n---SHEET---\n');
+  let hash: string;
+  if (deps.preferCsv) {
+    hash = fastBufferHashHex(
+      `${cfg.syncMode}::`,
+      fetchedPayloads.map((p) => ({
+        tag: `${p.sheetRole}:${p.label}:${p.url}:`,
+        buffer: p.fetched.buffer,
+      }))
+    );
+  } else {
+    const hashObj = crypto.createHash('sha256').update(`${cfg.syncMode}::`);
+    for (const p of fetchedPayloads) {
+      hashObj.update(`${p.sheetRole}:${p.label}:${p.url}:`);
+      hashObj.update(p.fetched.buffer);
+      hashObj.update('\n---SHEET---\n');
+    }
+    hash = hashObj.digest('hex');
   }
-  const hash = hashObj.digest('hex');
 
   if (
     !params.force &&
@@ -2896,6 +3014,11 @@ export async function runCuttingSheetSyncCore(params: {
   let totalUnmatched = 0;
   const allSamples: string[] = [];
 
+  const recordById = new Map<string, PlanningRecord>();
+  for (const rec of state.records) {
+    recordById.set(rec.id, rec);
+  }
+  const recordIndex = buildRecordLookupIndex(state.records);
   for (const payload of fetchedPayloads) {
     try {
       const parsed =
@@ -2916,6 +3039,7 @@ export async function runCuttingSheetSyncCore(params: {
               syncMode: cfg.syncMode,
               defaultFactory: payload.defaultFactory,
               sheetRole: payload.sheetRole,
+              recordIndex,
             });
 
       totalMatchedRows += parsed.matchedRows;
@@ -2945,7 +3069,7 @@ export async function runCuttingSheetSyncCore(params: {
       for (const upd of parsed.recordUpdates) {
         const key = upd.primaryRecordId || upd.recordIds[0] || '';
         if (!key) continue;
-        const matchedRec = state.records.find((r) => r.id === key);
+        const matchedRec = recordById.get(key);
         if (matchedRec) updatedFactories.add(matchedRec.factory);
 
         const prev = mergedUpdatesMap.get(key);

@@ -15,6 +15,7 @@ function buildWorkerSyncDeps(env: WorkerEnv): CuttingSheetSyncDeps {
     applySynced: (params) => applySyncedCuttingDataD1(env, params),
     assertUrlSafe: assertSafeExternalUrlWorker,
     maxUploadBytes: MAX_UPLOAD_BYTES,
+    preferCsv: true,
   };
 }
 
@@ -38,10 +39,11 @@ export async function importCuttingFileBufferWorker(
 }
 
 export async function runScheduledCuttingSheetCheckWorker(env: WorkerEnv): Promise<void> {
-  const cfg = (await getWorkspaceStateD1(env)).cuttingSheetSync;
+  const state = await getWorkspaceStateD1(env);
+  const cfg = state.cuttingSheetSync;
   if (!cfg.enabled) return;
   const hasUrl =
-    Boolean(cfg.sheetUrl.trim()) ||
+    Boolean((cfg.sheetUrl || '').trim()) ||
     Boolean((cfg.outputSheetUrl || '').trim()) ||
     Boolean((cfg.packingSheetUrl || '').trim()) ||
     Object.values(cfg.factoryUrls || {}).some((v) => typeof v === 'string' && Boolean(v.trim())) ||
@@ -52,12 +54,6 @@ export async function runScheduledCuttingSheetCheckWorker(env: WorkerEnv): Promi
       (v) => typeof v === 'string' && Boolean(v.trim())
     );
   if (!hasUrl) return;
-
-  const intervalMs = Math.max(1, cfg.intervalMinutes || 5) * 60_000;
-  const elapsedMs = cfg.lastCheckedAtIso
-    ? Date.now() - Date.parse(cfg.lastCheckedAtIso)
-    : Infinity;
-  if (Number.isFinite(elapsedMs) && elapsedMs < intervalMs) return;
 
   await runCuttingSheetSyncWorker(env, { trigger: 'Auto', force: false });
 }

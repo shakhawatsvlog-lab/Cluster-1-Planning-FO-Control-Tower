@@ -134,7 +134,7 @@ export const DEFAULT_CUTTING_SHEET_CONFIG: CuttingSheetSyncConfig = {
   packingFactoryUrls: {},
   factoryStatuses: {},
   syncMode: 'auto',
-  intervalMinutes: 5,
+  intervalMinutes: 1440,
   lastCheckedAtIso: null,
   lastUpdatedAtIso: null,
   lastStatus: 'Idle',
@@ -152,11 +152,5 @@ export const DEFAULT_CUTTING_SHEET_CONFIG: CuttingSheetSyncConfig = {
 };
 
 export const CUTTING_SYNC_INTERVAL_OPTIONS: Array<{ value: number; label: string }> = [
-  { value: 1, label: 'Every 1 minute (Live Auto-Sync while open · 5m background)' },
-  { value: 5, label: 'Every 5 minutes (Recommended — Continuous Auto-Sync)' },
-  { value: 15, label: 'Every 15 minutes' },
-  { value: 30, label: 'Every 30 minutes' },
-  { value: 60, label: 'Every 1 hour' },
-  { value: 360, label: 'Every 6 hours' },
-  { value: 1440, label: 'Once Daily (Every 24 hours)' },
+  { value: 1440, label: 'Auto-Sync: Daily (1x/day · 02:00 UTC + Manual Sync Now)' },
 ];
