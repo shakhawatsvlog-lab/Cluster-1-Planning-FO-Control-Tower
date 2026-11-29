@@ -2260,10 +2260,19 @@ async function startServer() {
                   id.includes('/vite/dist/client/client.mjs') ||
                   code.includes('transport.connect(createHMRHandler(handleMessage))')
                 ) {
-                  return code.replace(
-                    'transport.connect(createHMRHandler(handleMessage));',
-                    '/* HMR WebSocket disabled via DISABLE_HMR=true */'
-                  );
+                  return code
+                    .replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* HMR WebSocket disabled via DISABLE_HMR=true */'
+                    )
+                    .replace(
+                      'else throw new SendBeforeConnectError("send was called before connect");',
+                      'else return;'
+                    )
+                    .replace(
+                      'else throw new SendBeforeConnectError("invoke was called before connect");',
+                      'else return undefined;'
+                    );
                 }
                 return null;
               },
