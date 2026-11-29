@@ -50,6 +50,7 @@ import {
   deleteReminderRecipientD1,
   getAdminAuthUpdatedAtIsoD1,
   getPendingOtpD1,
+  getProductionDataStateD1,
   getPublicFoNeededStateD1,
   getPublicMasterPlanStateD1,
   getPublicWorkspaceStateD1,
@@ -2231,11 +2232,141 @@ export async function handleWorkerFetch(
         message: result.message,
         records: result.records,
         cuttingEntries: result.cuttingEntries,
+        productionRows: result.productionRows,
+        syncSummary: result.syncSummary,
         cuttingSheetSync: result.cuttingSheetSync,
       });
     } catch (error) {
       console.error('POST /api/cutting-sheet/sync error:', error);
       const safe = toSafeClientErrorWorker(error, 'Failed to sync online cutting sheet.');
+      return jsonResponse(request, env, { ok: false, message: safe, error: safe }, 500);
+    }
+  }
+
+  if (method === 'GET' && path === '/api/production-data') {
+    const rawFactory = (url.searchParams.get('factory') || '').trim();
+    const factory = ALLOWED_FACTORIES.includes(rawFactory as FactoryName)
+      ? (rawFactory as FactoryName)
+      : null;
+    const rawDate = (url.searchParams.get('date') || '').trim();
+    const dateIso = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : null;
+    const payload = await getProductionDataStateD1(env, { factory, dateIso });
+    return jsonResponse(request, env, payload, 200, { 'Cache-Control': 'no-store' });
+  }
+
+  if (method === 'POST' && path === '/api/sync-production') {
+    const limited = await enforceRateLimit(request, env, {
+      name: 'api-upload-sync',
+      windowMs: 5 * 60_000,
+      maxRequests: 25,
+      message: 'Too many file uploads or sync requests. Please wait a few minutes.',
+    });
+    if (limited) return limited;
+
+    const denied = await requireAdminWorker(request, env);
+    if (denied) return denied;
+
+    try {
+      let trigger: 'Auto' | 'Manual' = 'Manual';
+      let force = true;
+      const contentType = (request.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        const parsedBody = await readJsonBody(request);
+        if (parsedBody.ok && parsedBody.data && typeof parsedBody.data === 'object') {
+          const b = parsedBody.data as { trigger?: string; force?: boolean };
+          if (b.trigger === 'Auto') {
+            trigger = 'Auto';
+            force = typeof b.force === 'boolean' ? b.force : false;
+          } else if (typeof b.force === 'boolean') {
+            force = b.force;
+          }
+        }
+      }
+      const result = await runCuttingSheetSyncWorker(env, { trigger, force });
+      const summary = result.syncSummary;
+      return jsonResponse(request, env, {
+        ok: result.ok,
+        updated: result.updated,
+        message: result.message,
+        syncSummary: summary,
+        counts: summary
+          ? {
+              totalRows: summary.totalRows,
+              cuttingRows: summary.cuttingRowCount,
+              outputRows: summary.outputRowCount,
+              packingRows: summary.packingRowCount,
+              totalCuttingQty: summary.totalCuttingQty,
+              totalOutputQty: summary.totalOutputQty,
+              totalPackingQty: summary.totalPackingQty,
+            }
+          : undefined,
+        productionRows: result.productionRows,
+        records: result.records,
+        cuttingEntries: result.cuttingEntries,
+        cuttingSheetSync: result.cuttingSheetSync,
+      });
+    } catch (error) {
+      console.error('POST /api/sync-production error:', error);
+      const safe = toSafeClientErrorWorker(error, 'Failed to sync production sheet data.');
+      return jsonResponse(request, env, { ok: false, message: safe, error: safe }, 500);
+    }
+  }
+
+  if (method === 'POST' && path === '/api/webhook/sheet-updated') {
+    const limited = await enforceRateLimit(request, env, {
+      name: 'api-upload-sync',
+      windowMs: 5 * 60_000,
+      maxRequests: 25,
+      message: 'Too many file uploads or sync requests. Please wait a few minutes.',
+    });
+    if (limited) return limited;
+
+    const isAdmin = await isAdminAuthorizedWorker(request, env);
+    let webhookOk = isAdmin;
+    if (!webhookOk) {
+      const configuredSecret = (
+        env.SHEET_WEBHOOK_SECRET ||
+        env.EMAIL_WEBHOOK_SECRET ||
+        ''
+      ).trim();
+      if (configuredSecret) {
+        const headerSecret = (request.headers.get('x-webhook-secret') || '').trim();
+        const authHeader = (request.headers.get('authorization') || '').trim();
+        const bearerSecret = /^bearer\s+(.+)$/i.test(authHeader)
+          ? authHeader.replace(/^bearer\s+/i, '').trim()
+          : '';
+        const provided = headerSecret || bearerSecret;
+        if (provided) {
+          const a = crypto.createHash('sha256').update(provided).digest();
+          const b = crypto.createHash('sha256').update(configuredSecret).digest();
+          webhookOk = crypto.timingSafeEqual(a, b);
+        }
+      }
+    }
+
+    if (!webhookOk) {
+      return jsonResponse(
+        request,
+        env,
+        {
+          ok: false,
+          error: 'Unauthorized webhook trigger. Supply a valid X-Webhook-Secret or admin session.',
+        },
+        401
+      );
+    }
+
+    try {
+      const result = await runCuttingSheetSyncWorker(env, { trigger: 'Auto', force: true });
+      return jsonResponse(request, env, {
+        ok: result.ok,
+        updated: result.updated,
+        message: result.message,
+        syncSummary: result.syncSummary,
+      });
+    } catch (error) {
+      console.error('POST /api/webhook/sheet-updated error:', error);
+      const safe = toSafeClientErrorWorker(error, 'Failed to process sheet update webhook.');
       return jsonResponse(request, env, { ok: false, message: safe, error: safe }, 500);
     }
   }
@@ -2320,6 +2451,8 @@ export async function handleWorkerFetch(
         message: result.message,
         records: result.records,
         cuttingEntries: result.cuttingEntries,
+        productionRows: result.productionRows,
+        syncSummary: result.syncSummary,
         cuttingSheetSync: result.cuttingSheetSync,
       });
     } catch (error) {

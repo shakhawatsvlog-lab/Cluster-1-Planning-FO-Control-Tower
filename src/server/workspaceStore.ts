@@ -21,6 +21,8 @@ import type {
   CuttingSheetLinkScope,
   CuttingSheetSyncConfig,
   CuttingSheetSyncLog,
+  NormalizedProductionRow,
+  SheetValidationIssue,
 } from '../shared/cuttingSheetTypes.ts';
 import {
   appendDeliveryLogToState,
@@ -31,6 +33,7 @@ import {
   buildInitialWorkspaceData,
   buildSafetyBackupPayload,
   createPasswordRecord,
+  getProductionDataFromState,
   getPublicFoNeededFromState,
   getPublicMasterPlanFromState,
   getPublicWorkspaceFromState,
@@ -175,6 +178,13 @@ export function getPublicFoNeededState(
   factoryFilter?: FactoryName | null
 ): PublicFoNeededResponse {
   return getPublicFoNeededFromState(getWorkspaceState(), factoryFilter);
+}
+
+export function getProductionDataState(filters?: {
+  factory?: FactoryName | null;
+  dateIso?: string | null;
+}) {
+  return getProductionDataFromState(getWorkspaceState(), filters);
 }
 
 export function isAdminPasswordConfigured(): boolean {
@@ -399,6 +409,10 @@ export function applySyncedCuttingEntries(params: {
   replaceSheetEntries: boolean;
   scopedFactories?: FactoryName[];
   recordUpdates?: RecordSheetPatch[];
+  productionRows?: NormalizedProductionRow[];
+  replaceProductionRows?: boolean;
+  validationIssues?: SheetValidationIssue[];
+  unmappedHeaders?: string[];
   syncPatch: Partial<CuttingSheetSyncConfig>;
   logEntry?: CuttingSheetSyncLog;
 }): PersistedWorkspaceData {

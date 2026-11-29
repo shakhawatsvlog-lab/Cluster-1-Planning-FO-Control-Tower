@@ -39,6 +39,7 @@ import {
   bootstrapInitialAdminPassword,
   deleteReminderRecipient,
   getAdminAuthUpdatedAtIso,
+  getProductionDataState,
   getPublicFoNeededState,
   getPublicMasterPlanState,
   getPublicWorkspaceState,
@@ -122,6 +123,28 @@ let pendingOtp: PendingPasswordOtp | null = null;
 function isAdminAuthorized(req: express.Request): boolean {
   const token = extractAdminTokenFromRequest(req);
   return verifySignedAdminSessionToken(token, getAdminAuthUpdatedAtIso());
+}
+
+function isSheetWebhookAuthorized(req: express.Request): boolean {
+  if (isAdminAuthorized(req)) return true;
+  const configuredSecret = (
+    process.env.SHEET_WEBHOOK_SECRET ||
+    process.env.EMAIL_WEBHOOK_SECRET ||
+    ''
+  ).trim();
+  if (!configuredSecret) return false;
+
+  const headerSecret = String(req.headers['x-webhook-secret'] || '').trim();
+  const authHeader = String(req.headers.authorization || '').trim();
+  const bearerSecret = /^bearer\s+(.+)$/i.test(authHeader)
+    ? authHeader.replace(/^bearer\s+/i, '').trim()
+    : '';
+  const provided = headerSecret || bearerSecret;
+  if (!provided) return false;
+
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(configuredSecret).digest();
+  return crypto.timingSafeEqual(a, b);
 }
 
 function hashOtp(code: string, salt: string): string {
@@ -1741,11 +1764,83 @@ async function startServer() {
         message: result.message,
         records: result.records,
         cuttingEntries: result.cuttingEntries,
+        productionRows: result.productionRows,
+        syncSummary: result.syncSummary,
         cuttingSheetSync: result.cuttingSheetSync,
       });
     } catch (error) {
       console.error('POST /api/cutting-sheet/sync error:', error);
       const safe = toSafeClientError(error, 'Failed to sync online cutting sheet.');
+      res.status(500).json({ ok: false, message: safe, error: safe });
+    }
+  });
+
+  app.get('/api/production-data', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawFactory = typeof req.query.factory === 'string' ? req.query.factory.trim() : '';
+    const factory = ALLOWED_FACTORIES.includes(rawFactory as FactoryName)
+      ? (rawFactory as FactoryName)
+      : null;
+    const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const dateIso = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : null;
+    res.json(getProductionDataState({ factory, dateIso }));
+  });
+
+  app.post('/api/sync-production', uploadSyncLimiter, async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const body = (req.body || {}) as { trigger?: string; force?: boolean };
+      const trigger: 'Auto' | 'Manual' = body.trigger === 'Auto' ? 'Auto' : 'Manual';
+      const force = typeof body.force === 'boolean' ? body.force : trigger === 'Manual';
+      const result = await runCuttingSheetSync({ trigger, force });
+      const summary = result.syncSummary;
+      res.json({
+        ok: result.ok,
+        updated: result.updated,
+        message: result.message,
+        syncSummary: summary,
+        counts: summary
+          ? {
+              totalRows: summary.totalRows,
+              cuttingRows: summary.cuttingRowCount,
+              outputRows: summary.outputRowCount,
+              packingRows: summary.packingRowCount,
+              totalCuttingQty: summary.totalCuttingQty,
+              totalOutputQty: summary.totalOutputQty,
+              totalPackingQty: summary.totalPackingQty,
+            }
+          : undefined,
+        productionRows: result.productionRows,
+        records: result.records,
+        cuttingEntries: result.cuttingEntries,
+        cuttingSheetSync: result.cuttingSheetSync,
+      });
+    } catch (error) {
+      console.error('POST /api/sync-production error:', error);
+      const safe = toSafeClientError(error, 'Failed to sync production sheet data.');
+      res.status(500).json({ ok: false, message: safe, error: safe });
+    }
+  });
+
+  app.post('/api/webhook/sheet-updated', uploadSyncLimiter, async (req, res) => {
+    if (!isSheetWebhookAuthorized(req)) {
+      res.status(401).json({
+        ok: false,
+        error: 'Unauthorized webhook trigger. Supply a valid X-Webhook-Secret or admin session.',
+      });
+      return;
+    }
+    try {
+      const result = await runCuttingSheetSync({ trigger: 'Auto', force: true });
+      res.json({
+        ok: result.ok,
+        updated: result.updated,
+        message: result.message,
+        syncSummary: result.syncSummary,
+      });
+    } catch (error) {
+      console.error('POST /api/webhook/sheet-updated error:', error);
+      const safe = toSafeClientError(error, 'Failed to process sheet update webhook.');
       res.status(500).json({ ok: false, message: safe, error: safe });
     }
   });
@@ -1804,6 +1899,8 @@ async function startServer() {
         message: result.message,
         records: result.records,
         cuttingEntries: result.cuttingEntries,
+        productionRows: result.productionRows,
+        syncSummary: result.syncSummary,
         cuttingSheetSync: result.cuttingSheetSync,
       });
     } catch (error) {

@@ -4,6 +4,8 @@ import type {
   CuttingSheetLinkScope,
   CuttingSheetSyncConfig,
   CuttingSheetSyncLog,
+  NormalizedProductionRow,
+  SheetValidationIssue,
 } from '../shared/cuttingSheetTypes.ts';
 import type {
   ReminderDeliveryLog,
@@ -21,6 +23,7 @@ import {
   buildInitialWorkspaceData,
   buildSafetyBackupPayload,
   createPasswordRecord,
+  getProductionDataFromState,
   getPublicFoNeededFromState,
   getPublicMasterPlanFromState,
   getPublicWorkspaceFromState,
@@ -235,6 +238,14 @@ export async function getPublicFoNeededStateD1(
 ) {
   const state = await getWorkspaceStateD1(env);
   return getPublicFoNeededFromState(state, factoryFilter);
+}
+
+export async function getProductionDataStateD1(
+  env: WorkerEnv,
+  filters?: { factory?: FactoryName | null; dateIso?: string | null }
+) {
+  const state = await getWorkspaceStateD1(env);
+  return getProductionDataFromState(state, filters);
 }
 
 export async function updatePlanningWorkspaceD1(
@@ -577,6 +588,10 @@ export async function applySyncedCuttingDataD1(
     replaceSheetEntries: boolean;
     scopedFactories?: FactoryName[];
     recordUpdates?: RecordSheetPatch[];
+    productionRows?: NormalizedProductionRow[];
+    replaceProductionRows?: boolean;
+    validationIssues?: SheetValidationIssue[];
+    unmappedHeaders?: string[];
     syncPatch: Partial<CuttingSheetSyncConfig>;
     logEntry?: CuttingSheetSyncLog;
   }

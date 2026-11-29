@@ -26,6 +26,77 @@ export interface CuttingSheetSyncLog {
   sampleUnmatched?: string[];
 }
 
+export type CuttingSheetLinkRole = 'cutting' | 'output' | 'packing';
+export type CuttingSheetLinkScope = 'combined' | FactoryName;
+
+export type SheetValidationIssueReason =
+  | 'missing_date'
+  | 'unmapped_header'
+  | 'invalid_number'
+  | 'duplicate_or_merged';
+
+export interface SheetValidationIssue {
+  id: string;
+  sheetLabel: string;
+  role: CuttingSheetLinkRole;
+  rowNumber: number;
+  columnName?: string;
+  reason: SheetValidationIssueReason;
+  message: string;
+  rawSnippet?: string;
+}
+
+export interface NormalizedProductionRow {
+  key: string; // `${dateIso}_${line}_${style}_${po}`
+  dateIso: string; // YYYY-MM-DD
+  factory: FactoryName | '';
+  line: string; // trimmed + uppercase
+  style: string; // trimmed + uppercase
+  po: string; // trimmed + uppercase
+  pgNumber: string;
+  cuttingQty: number | null;
+  outputQty: number | null;
+  packingQty: number | null;
+  rowHash: string;
+  updatedAtIso: string;
+}
+
+export interface ProductionSyncSummary {
+  lastSyncedAtIso: string | null;
+  autoSyncEnabled: boolean;
+  totalRows: number;
+  cuttingRowCount: number;
+  outputRowCount: number;
+  packingRowCount: number;
+  totalCuttingQty: number;
+  totalOutputQty: number;
+  totalPackingQty: number;
+  addedCount: number;
+  editedCount: number;
+  deletedCount: number;
+  unchangedCount: number;
+  unmappedHeaders: string[];
+  validationIssues: SheetValidationIssue[];
+}
+
+export const DEFAULT_PRODUCTION_SYNC_SUMMARY: ProductionSyncSummary = {
+  lastSyncedAtIso: null,
+  autoSyncEnabled: false,
+  totalRows: 0,
+  cuttingRowCount: 0,
+  outputRowCount: 0,
+  packingRowCount: 0,
+  totalCuttingQty: 0,
+  totalOutputQty: 0,
+  totalPackingQty: 0,
+  addedCount: 0,
+  editedCount: 0,
+  deletedCount: 0,
+  unchangedCount: 0,
+  unmappedHeaders: [],
+  validationIssues: [],
+};
+
 export interface CuttingSheetSyncConfig {
   enabled: boolean;
   sheetUrl: string;
@@ -49,11 +120,9 @@ export interface CuttingSheetSyncConfig {
   lastOutputTotalQty?: number;
   lastPackingMatchedCount?: number;
   lastPackingTotalQty?: number;
+  productionSyncSummary?: ProductionSyncSummary;
   logs: CuttingSheetSyncLog[];
 }
-
-export type CuttingSheetLinkRole = 'cutting' | 'output' | 'packing';
-export type CuttingSheetLinkScope = 'combined' | FactoryName;
 
 export const DEFAULT_CUTTING_SHEET_CONFIG: CuttingSheetSyncConfig = {
   enabled: false,
@@ -78,6 +147,7 @@ export const DEFAULT_CUTTING_SHEET_CONFIG: CuttingSheetSyncConfig = {
   lastOutputTotalQty: 0,
   lastPackingMatchedCount: 0,
   lastPackingTotalQty: 0,
+  productionSyncSummary: { ...DEFAULT_PRODUCTION_SYNC_SUMMARY },
   logs: [],
 };
 

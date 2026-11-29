@@ -3,7 +3,11 @@ import type {
   FactoryName,
   PlanningRecord,
 } from '../shared/plannerTypes.ts';
-import type { CuttingSheetSyncConfig } from '../shared/cuttingSheetTypes.ts';
+import type {
+  CuttingSheetSyncConfig,
+  NormalizedProductionRow,
+  ProductionSyncSummary,
+} from '../shared/cuttingSheetTypes.ts';
 import {
   applySyncedCuttingEntries,
   getWorkspaceState,
@@ -50,6 +54,8 @@ export async function runCuttingSheetSync(params: {
   updated: boolean;
   records: PlanningRecord[];
   cuttingEntries: DailyCuttingEntry[];
+  productionRows: NormalizedProductionRow[];
+  syncSummary?: ProductionSyncSummary;
   cuttingSheetSync: CuttingSheetSyncConfig;
   message: string;
 }> {
@@ -65,6 +71,8 @@ export async function importCuttingFileBuffer(params: {
   ok: boolean;
   records: PlanningRecord[];
   cuttingEntries: DailyCuttingEntry[];
+  productionRows: NormalizedProductionRow[];
+  syncSummary?: ProductionSyncSummary;
   cuttingSheetSync: CuttingSheetSyncConfig;
   message: string;
 }> {

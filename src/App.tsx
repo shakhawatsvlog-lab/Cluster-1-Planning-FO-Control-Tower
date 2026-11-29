@@ -45,6 +45,7 @@ import type {
   CuttingSheetLinkRole,
   CuttingSheetLinkScope,
   CuttingSheetSyncConfig,
+  NormalizedProductionRow,
 } from './shared/cuttingSheetTypes.ts';
 import { Sidebar } from './components/Sidebar.tsx';
 import type { NavTab } from './components/Sidebar.tsx';
@@ -159,6 +160,7 @@ interface WorkspaceApiResponse {
   smtpStatus: SmtpSettingsPublic;
   siteConfig?: WebsiteControlConfig;
   cuttingSheetSync?: CuttingSheetSyncConfig;
+  productionRows?: NormalizedProductionRow[];
   adminUnlocked?: boolean;
   adminToken?: string;
   needsInitialSetup?: boolean;
@@ -188,6 +190,7 @@ export default function App() {
   const [cuttingSheetSync, setCuttingSheetSync] = useState<CuttingSheetSyncConfig>(
     DEFAULT_CUTTING_SHEET_CONFIG
   );
+  const [productionRows, setProductionRows] = useState<NormalizedProductionRow[]>([]);
   const [adminUnlocked, setAdminUnlocked] = useState(false);
   const [needsInitialSetup, setNeedsInitialSetup] = useState(false);
   const [adminLoginModalOpen, setAdminLoginModalOpen] = useState(false);
@@ -453,6 +456,9 @@ export default function App() {
       setMeta(data.meta);
       setRecords(normalizedRecords);
       setCuttingEntries(Array.isArray(data.cuttingEntries) ? data.cuttingEntries : []);
+      if (Array.isArray(data.productionRows)) {
+        setProductionRows(data.productionRows);
+      }
       if (data.referenceDateIso) setReferenceDateIso(data.referenceDateIso);
       setHasCustomEdits(Boolean(data.hasCustomEdits));
       setReminders(data.reminders);
@@ -737,6 +743,7 @@ export default function App() {
         if (data.meta) setMeta(data.meta);
         if (normalizedRecords.length > 0) setRecords(normalizedRecords);
         if (Array.isArray(data.cuttingEntries)) setCuttingEntries(data.cuttingEntries);
+        if (Array.isArray(data.productionRows)) setProductionRows(data.productionRows);
         if (data.referenceDateIso) setReferenceDateIso(data.referenceDateIso);
         if (data.siteConfig) setSiteConfig(data.siteConfig);
         if (data.cuttingSheetSync) setCuttingSheetSync(data.cuttingSheetSync);
@@ -812,7 +819,7 @@ export default function App() {
     };
   }, [portalRoute, adminUnlocked, buildHeaders, saveLocalBackup, setSessionToken]);
 
-  // Automatic change-detection loop for saved online sheet links while Control Tower is open
+  // Automatic real-time change-detection loop (every 45s while active + visibility resume) for saved online sheet links
   const autoSheetCheckInFlightRef = useRef(false);
   const lastAutoSheetAttemptMsRef = useRef(0);
   const cuttingSheetSyncMetaRef = useRef(cuttingSheetSync);
@@ -834,7 +841,7 @@ export default function App() {
         (v) => typeof v === 'string' && Boolean(v.trim())
       );
 
-    const checkSavedLinksForChanges = async () => {
+    const checkSavedLinksForChanges = async (minCooldownMs = 45_000) => {
       if (!active || autoSheetCheckInFlightRef.current || isBrowserOffline()) return;
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       if (pendingLocalChangesRef.current || syncTimerRef.current !== null) return;
@@ -842,24 +849,18 @@ export default function App() {
       const cfg = cuttingSheetSyncMetaRef.current;
       if (!cfg.enabled || !hasAnySavedUrl(cfg)) return;
 
-      const intervalMs = Math.max(1, cfg.intervalMinutes || 5) * 60_000;
-      const lastCheckedMs = cfg.lastCheckedAtIso ? Date.parse(cfg.lastCheckedAtIso) : 0;
-      const elapsedSinceServerCheck =
-        Number.isFinite(lastCheckedMs) && lastCheckedMs > 0
-          ? Date.now() - lastCheckedMs
-          : Infinity;
       const elapsedSinceClientAttempt = Date.now() - lastAutoSheetAttemptMsRef.current;
-
-      if (elapsedSinceServerCheck < intervalMs || elapsedSinceClientAttempt < 45_000) {
+      if (elapsedSinceClientAttempt < minCooldownMs) {
         return;
       }
 
       autoSheetCheckInFlightRef.current = true;
       lastAutoSheetAttemptMsRef.current = Date.now();
       try {
-        const res = await fetch(apiUrl('/api/cutting-sheet/sync'), {
+        const res = await fetch(apiUrl('/api/sync-production'), {
           method: 'POST',
           credentials: 'include',
+          cache: 'no-store',
           headers: buildHeaders(true),
           body: JSON.stringify({ trigger: 'Auto', force: false }),
         });
@@ -869,10 +870,14 @@ export default function App() {
           updated?: boolean;
           records?: PlanningRecord[];
           cuttingEntries?: DailyCuttingEntry[];
+          productionRows?: NormalizedProductionRow[];
           cuttingSheetSync?: CuttingSheetSyncConfig;
         };
         if (data.cuttingSheetSync) {
           setCuttingSheetSync(data.cuttingSheetSync);
+        }
+        if (Array.isArray(data.productionRows)) {
+          setProductionRows(data.productionRows);
         }
         if (data.updated) {
           const nextRecords =
@@ -896,24 +901,32 @@ export default function App() {
           setLastAdminSyncedAt(formatCurrentTimeLabel());
         }
       } catch {
-        // Silent background check; next interval or server cron will retry automatically
+        // Silent background check; next 45s poll or server cron will retry automatically
       } finally {
         autoSheetCheckInFlightRef.current = false;
       }
     };
 
     const initialTimer = window.setTimeout(() => {
-      void checkSavedLinksForChanges();
+      void checkSavedLinksForChanges(15_000);
     }, 6_000);
 
     const intervalTimer = window.setInterval(() => {
-      void checkSavedLinksForChanges();
-    }, 30_000);
+      void checkSavedLinksForChanges(45_000);
+    }, 45_000);
+
+    const handleVisibilityCheck = () => {
+      if (document.visibilityState === 'visible') {
+        void checkSavedLinksForChanges(30_000);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityCheck);
 
     return () => {
       active = false;
       window.clearTimeout(initialTimer);
       window.clearInterval(intervalTimer);
+      document.removeEventListener('visibilitychange', handleVisibilityCheck);
     };
   }, [portalRoute, adminUnlocked, buildHeaders, saveLocalBackup]);
 
@@ -1443,6 +1456,7 @@ export default function App() {
         setMeta(data.meta);
         setRecords(data.records);
         setCuttingEntries([]);
+        setProductionRows(Array.isArray(data.productionRows) ? data.productionRows : []);
         setHasCustomEdits(false);
         setReminders(data.reminders);
         setSmtpStatus(data.smtpStatus || INITIAL_SMTP_STATUS);
@@ -1592,6 +1606,7 @@ export default function App() {
       setRecords(normalizedRecords);
     }
     if (Array.isArray(data.cuttingEntries)) setCuttingEntries(data.cuttingEntries);
+    if (Array.isArray(data.productionRows)) setProductionRows(data.productionRows);
     if (data.referenceDateIso) setReferenceDateIso(data.referenceDateIso);
     if (data.hasCustomEdits !== undefined) setHasCustomEdits(Boolean(data.hasCustomEdits));
     if (data.siteConfig) setSiteConfig(data.siteConfig);
@@ -1871,6 +1886,7 @@ export default function App() {
       setMeta(data.meta);
       setRecords(normalized);
       setCuttingEntries(Array.isArray(data.cuttingEntries) ? data.cuttingEntries : []);
+      if (Array.isArray(data.productionRows)) setProductionRows(data.productionRows);
       if (data.referenceDateIso) setReferenceDateIso(data.referenceDateIso);
       setHasCustomEdits(Boolean(data.hasCustomEdits));
       setReminders(data.reminders);
@@ -1989,9 +2005,10 @@ export default function App() {
     const trigger = options?.trigger ?? 'Manual';
     const force = options?.force ?? trigger === 'Manual';
     try {
-      const res = await fetch(apiUrl('/api/cutting-sheet/sync'), {
+      const res = await fetch(apiUrl('/api/sync-production'), {
         method: 'POST',
         credentials: 'include',
+        cache: 'no-store',
         headers: buildHeaders(true),
         body: JSON.stringify({ trigger, force }),
       });
@@ -2002,10 +2019,14 @@ export default function App() {
         error?: string;
         records?: PlanningRecord[];
         cuttingEntries?: DailyCuttingEntry[];
+        productionRows?: NormalizedProductionRow[];
         cuttingSheetSync?: CuttingSheetSyncConfig;
       };
       if (data.cuttingSheetSync) {
         setCuttingSheetSync(data.cuttingSheetSync);
+      }
+      if (Array.isArray(data.productionRows)) {
+        setProductionRows(data.productionRows);
       }
       if (data.updated || trigger === 'Manual') {
         const nextRecords =
@@ -2023,6 +2044,9 @@ export default function App() {
         }
         if (meta && (Array.isArray(data.records) || Array.isArray(data.cuttingEntries))) {
           saveLocalBackup(meta, nextRecords, nextCutting);
+        }
+        if (data.ok) {
+          setLastAdminSyncedAt(formatCurrentTimeLabel());
         }
       }
       return {
@@ -2079,10 +2103,14 @@ export default function App() {
         error?: string;
         records?: PlanningRecord[];
         cuttingEntries?: DailyCuttingEntry[];
+        productionRows?: NormalizedProductionRow[];
         cuttingSheetSync?: CuttingSheetSyncConfig;
       };
       if (data.cuttingSheetSync) {
         setCuttingSheetSync(data.cuttingSheetSync);
+      }
+      if (Array.isArray(data.productionRows)) {
+        setProductionRows(data.productionRows);
       }
       const nextRecords =
         Array.isArray(data.records) && data.records.length > 0 ? data.records : records;
@@ -2918,6 +2946,7 @@ export default function App() {
                   cuttingEntries={cuttingEntries}
                   referenceDateIso={referenceDateIso}
                   cuttingSheetSync={cuttingSheetSync}
+                  productionRows={productionRows}
                   onSaveCuttingSheetConfig={handleSaveCuttingSheetConfig}
                   onRemoveCuttingSheetLink={handleRemoveCuttingSheetLink}
                   onSyncCuttingSheetNow={handleTriggerCuttingSheetSync}

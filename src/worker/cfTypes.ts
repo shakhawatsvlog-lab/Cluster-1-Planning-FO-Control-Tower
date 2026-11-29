@@ -52,4 +52,5 @@ export interface WorkerEnv {
   RESEND_API_KEY?: string;
   EMAIL_WEBHOOK_URL?: string;
   EMAIL_WEBHOOK_SECRET?: string;
+  SHEET_WEBHOOK_SECRET?: string;
 }

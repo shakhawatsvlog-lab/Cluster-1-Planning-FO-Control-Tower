@@ -35,4 +35,5 @@ EMAIL_FROM = "Alex Apparels Planning <noreply@alexapparels.com>"
 #   RESEND_API_KEY         -> Resend HTTPS email API key (recommended for Workers email delivery)
 #   EMAIL_WEBHOOK_URL      -> Optional HTTPS email relay webhook URL (e.g. Google Apps Script MailApp)
 #   EMAIL_WEBHOOK_SECRET   -> Optional Bearer token sent to EMAIL_WEBHOOK_URL
+#   SHEET_WEBHOOK_SECRET   -> Optional Bearer/header token authenticating POST /api/webhook/sheet-updated
 # ----------------------------------------------------------------------------

@@ -25,12 +25,18 @@ import type {
 } from '../shared/reminderTypes.ts';
 import { DEFAULT_WEBSITE_CONTROL_CONFIG } from '../shared/controlPanelTypes.ts';
 import type { WebsiteControlConfig } from '../shared/controlPanelTypes.ts';
-import { DEFAULT_CUTTING_SHEET_CONFIG } from '../shared/cuttingSheetTypes.ts';
+import {
+  DEFAULT_CUTTING_SHEET_CONFIG,
+  DEFAULT_PRODUCTION_SYNC_SUMMARY,
+} from '../shared/cuttingSheetTypes.ts';
 import type {
   CuttingSheetLinkRole,
   CuttingSheetLinkScope,
   CuttingSheetSyncConfig,
   CuttingSheetSyncLog,
+  NormalizedProductionRow,
+  ProductionSyncSummary,
+  SheetValidationIssue,
 } from '../shared/cuttingSheetTypes.ts';
 import { DEFAULT_MASTER_PLAN_CSV } from '../shared/defaultMasterPlanCsv.ts';
 
@@ -55,6 +61,7 @@ export interface PersistedWorkspaceData {
   meta: MasterPlanMeta;
   records: PlanningRecord[];
   cuttingEntries: DailyCuttingEntry[];
+  productionRows: NormalizedProductionRow[];
   referenceDateIso: string;
   hasCustomEdits: boolean;
   updatedAtIso: string;
@@ -208,6 +215,7 @@ export function buildInitialWorkspaceData(options: {
     meta: parsed.meta,
     records: parsed.records,
     cuttingEntries: [],
+    productionRows: [],
     referenceDateIso: new Date().toISOString().slice(0, 10),
     hasCustomEdits: false,
     updatedAtIso: new Date().toISOString(),
@@ -267,6 +275,7 @@ export function hydrateWorkspaceData(
     meta: parsed.meta,
     records: normalizeRecords(parsed.records),
     cuttingEntries: Array.isArray(parsed.cuttingEntries) ? parsed.cuttingEntries : [],
+    productionRows: Array.isArray(parsed.productionRows) ? parsed.productionRows : [],
     referenceDateIso:
       typeof parsed.referenceDateIso === 'string' && parsed.referenceDateIso
         ? parsed.referenceDateIso
@@ -306,6 +315,22 @@ export function hydrateWorkspaceData(
       factoryStatuses: {
         ...(parsed.cuttingSheetSync?.factoryStatuses ?? {}),
       },
+      productionSyncSummary: parsed.cuttingSheetSync?.productionSyncSummary
+        ? {
+            ...DEFAULT_PRODUCTION_SYNC_SUMMARY,
+            ...parsed.cuttingSheetSync.productionSyncSummary,
+            unmappedHeaders: Array.isArray(
+              parsed.cuttingSheetSync.productionSyncSummary.unmappedHeaders
+            )
+              ? parsed.cuttingSheetSync.productionSyncSummary.unmappedHeaders
+              : [],
+            validationIssues: Array.isArray(
+              parsed.cuttingSheetSync.productionSyncSummary.validationIssues
+            )
+              ? parsed.cuttingSheetSync.productionSyncSummary.validationIssues
+              : [],
+          }
+        : { ...DEFAULT_PRODUCTION_SYNC_SUMMARY },
       logs: Array.isArray(parsed.cuttingSheetSync?.logs)
         ? parsed.cuttingSheetSync!.logs
         : [],
@@ -336,6 +361,7 @@ export function getPublicWorkspaceFromState(state: PersistedWorkspaceData, isAdm
       meta: state.meta,
       records: state.records,
       cuttingEntries: state.cuttingEntries,
+      productionRows: state.productionRows ?? [],
       referenceDateIso: state.referenceDateIso,
       hasCustomEdits: state.hasCustomEdits,
       updatedAtIso: state.updatedAtIso,
@@ -383,6 +409,73 @@ export function getPublicWorkspaceFromState(state: PersistedWorkspaceData, isAdm
       logs: [],
     },
     needsInitialSetup,
+  };
+}
+
+export function getProductionDataFromState(
+  state: PersistedWorkspaceData,
+  filters?: { factory?: FactoryName | null; dateIso?: string | null }
+): {
+  ok: true;
+  productionRows: NormalizedProductionRow[];
+  syncSummary: ProductionSyncSummary;
+  counts: {
+    totalRows: number;
+    cuttingRows: number;
+    outputRows: number;
+    packingRows: number;
+    totalCuttingQty: number;
+    totalOutputQty: number;
+    totalPackingQty: number;
+  };
+} {
+  let rows = Array.isArray(state.productionRows) ? state.productionRows : [];
+  if (filters?.factory) {
+    rows = rows.filter((r) => r.factory === filters.factory);
+  }
+  if (filters?.dateIso) {
+    rows = rows.filter((r) => r.dateIso === filters.dateIso);
+  }
+
+  const baseSummary = state.cuttingSheetSync?.productionSyncSummary;
+  const cuttingRows = rows.filter((r) => r.cuttingQty !== null).length;
+  const outputRows = rows.filter((r) => r.outputQty !== null).length;
+  const packingRows = rows.filter((r) => r.packingQty !== null).length;
+  const totalCuttingQty = rows.reduce((sum, r) => sum + (r.cuttingQty ?? 0), 0);
+  const totalOutputQty = rows.reduce((sum, r) => sum + (r.outputQty ?? 0), 0);
+  const totalPackingQty = rows.reduce((sum, r) => sum + (r.packingQty ?? 0), 0);
+
+  const syncSummary: ProductionSyncSummary = {
+    ...DEFAULT_PRODUCTION_SYNC_SUMMARY,
+    ...(baseSummary ?? {}),
+    lastSyncedAtIso:
+      baseSummary?.lastSyncedAtIso ??
+      state.cuttingSheetSync?.lastUpdatedAtIso ??
+      state.cuttingSheetSync?.lastCheckedAtIso ??
+      null,
+    autoSyncEnabled: Boolean(state.cuttingSheetSync?.enabled),
+    totalRows: rows.length,
+    cuttingRowCount: filters?.factory || filters?.dateIso ? cuttingRows : (baseSummary?.cuttingRowCount ?? cuttingRows),
+    outputRowCount: filters?.factory || filters?.dateIso ? outputRows : (baseSummary?.outputRowCount ?? outputRows),
+    packingRowCount: filters?.factory || filters?.dateIso ? packingRows : (baseSummary?.packingRowCount ?? packingRows),
+    totalCuttingQty: filters?.factory || filters?.dateIso ? totalCuttingQty : (baseSummary?.totalCuttingQty ?? totalCuttingQty),
+    totalOutputQty: filters?.factory || filters?.dateIso ? totalOutputQty : (baseSummary?.totalOutputQty ?? totalOutputQty),
+    totalPackingQty: filters?.factory || filters?.dateIso ? totalPackingQty : (baseSummary?.totalPackingQty ?? totalPackingQty),
+  };
+
+  return {
+    ok: true,
+    productionRows: rows,
+    syncSummary,
+    counts: {
+      totalRows: syncSummary.totalRows,
+      cuttingRows: syncSummary.cuttingRowCount,
+      outputRows: syncSummary.outputRowCount,
+      packingRows: syncSummary.packingRowCount,
+      totalCuttingQty: syncSummary.totalCuttingQty,
+      totalOutputQty: syncSummary.totalOutputQty,
+      totalPackingQty: syncSummary.totalPackingQty,
+    },
   };
 }
 
@@ -529,6 +622,7 @@ export function buildSafetyBackupPayload(state: PersistedWorkspaceData) {
     meta: state.meta,
     records: state.records,
     cuttingEntries: state.cuttingEntries,
+    productionRows: state.productionRows ?? [],
     referenceDateIso: state.referenceDateIso,
     reminders: state.reminders,
     siteConfig: state.siteConfig,
@@ -638,6 +732,84 @@ export function applyPackingQtyPatchToState(
   };
 }
 
+const MAX_PERSISTED_PRODUCTION_ROWS = 1500;
+const MAX_PERSISTED_VALIDATION_ISSUES = 100;
+
+export function reconcileProductionRowsDiff(params: {
+  existingRows: NormalizedProductionRow[];
+  incomingRows: NormalizedProductionRow[];
+  replaceAll: boolean;
+  scopedFactories?: FactoryName[];
+  nowIso: string;
+}): {
+  mergedRows: NormalizedProductionRow[];
+  addedCount: number;
+  editedCount: number;
+  deletedCount: number;
+  unchangedCount: number;
+} {
+  const prevByKey = new Map<string, NormalizedProductionRow>();
+  for (const row of params.existingRows) {
+    prevByKey.set(row.key, row);
+  }
+  const incomingByKey = new Map<string, NormalizedProductionRow>();
+  for (const row of params.incomingRows) {
+    incomingByKey.set(row.key, row);
+  }
+
+  let addedCount = 0;
+  let editedCount = 0;
+  let deletedCount = 0;
+  let unchangedCount = 0;
+  const scopeSet =
+    params.scopedFactories && params.scopedFactories.length > 0
+      ? new Set<FactoryName>(params.scopedFactories)
+      : null;
+
+  const resultMap = new Map<string, NormalizedProductionRow>();
+
+  for (const [key, prev] of prevByKey.entries()) {
+    if (incomingByKey.has(key)) continue;
+    const inDeletedScope =
+      params.replaceAll || (scopeSet !== null && prev.factory !== '' && scopeSet.has(prev.factory));
+    if (inDeletedScope) {
+      deletedCount += 1;
+    } else {
+      resultMap.set(key, prev);
+      unchangedCount += 1;
+    }
+  }
+
+  for (const [key, nextRow] of incomingByKey.entries()) {
+    const prev = prevByKey.get(key);
+    if (!prev) {
+      addedCount += 1;
+      resultMap.set(key, { ...nextRow, updatedAtIso: params.nowIso });
+    } else if (prev.rowHash !== nextRow.rowHash) {
+      editedCount += 1;
+      resultMap.set(key, { ...nextRow, updatedAtIso: params.nowIso });
+    } else {
+      unchangedCount += 1;
+      resultMap.set(key, prev);
+    }
+  }
+
+  const mergedRows = Array.from(resultMap.values())
+    .sort((a, b) => {
+      if (a.dateIso !== b.dateIso) return b.dateIso.localeCompare(a.dateIso);
+      return a.key.localeCompare(b.key);
+    })
+    .slice(0, MAX_PERSISTED_PRODUCTION_ROWS);
+
+  return {
+    mergedRows,
+    addedCount,
+    editedCount,
+    deletedCount,
+    unchangedCount,
+  };
+}
+
 export function applySyncedCuttingToState(
   current: PersistedWorkspaceData,
   params: {
@@ -645,6 +817,10 @@ export function applySyncedCuttingToState(
     replaceSheetEntries: boolean;
     scopedFactories?: FactoryName[];
     recordUpdates?: RecordSheetPatch[];
+    productionRows?: NormalizedProductionRow[];
+    replaceProductionRows?: boolean;
+    validationIssues?: SheetValidationIssue[];
+    unmappedHeaders?: string[];
     syncPatch: Partial<CuttingSheetSyncConfig>;
     logEntry?: CuttingSheetSyncLog;
   }
@@ -652,6 +828,7 @@ export function applySyncedCuttingToState(
   let nextEntries = current.cuttingEntries;
   let nextRecords = current.records;
   let recordsModified = false;
+  const nowIso = new Date().toISOString();
 
   if (params.recordUpdates && params.recordUpdates.length > 0) {
     const patchByRecordId = new Map<
@@ -712,7 +889,6 @@ export function applySyncedCuttingToState(
       }
     }
     if (patchByRecordId.size > 0) {
-      const nowIso = new Date().toISOString();
       nextRecords = current.records.map((rec) => {
         const upd = patchByRecordId.get(rec.id);
         if (!upd) return rec;
@@ -816,6 +992,64 @@ export function applySyncedCuttingToState(
     );
   }
 
+  let nextProductionRows = Array.isArray(current.productionRows) ? current.productionRows : [];
+  let productionRowsModified = false;
+  let nextProductionSyncSummary: ProductionSyncSummary = {
+    ...DEFAULT_PRODUCTION_SYNC_SUMMARY,
+    ...(current.cuttingSheetSync.productionSyncSummary ?? {}),
+  };
+
+  if (params.productionRows !== undefined) {
+    const diff = reconcileProductionRowsDiff({
+      existingRows: nextProductionRows,
+      incomingRows: params.productionRows,
+      replaceAll: Boolean(params.replaceProductionRows),
+      scopedFactories: params.scopedFactories,
+      nowIso,
+    });
+    nextProductionRows = diff.mergedRows;
+    productionRowsModified = diff.addedCount > 0 || diff.editedCount > 0 || diff.deletedCount > 0;
+    const cuttingRowCount = nextProductionRows.filter((r) => r.cuttingQty !== null).length;
+    const outputRowCount = nextProductionRows.filter((r) => r.outputQty !== null).length;
+    const packingRowCount = nextProductionRows.filter((r) => r.packingQty !== null).length;
+    const totalCuttingQty = nextProductionRows.reduce((s, r) => s + (r.cuttingQty ?? 0), 0);
+    const totalOutputQty = nextProductionRows.reduce((s, r) => s + (r.outputQty ?? 0), 0);
+    const totalPackingQty = nextProductionRows.reduce((s, r) => s + (r.packingQty ?? 0), 0);
+
+    nextProductionSyncSummary = {
+      lastSyncedAtIso: params.syncPatch.lastCheckedAtIso ?? nowIso,
+      autoSyncEnabled:
+        params.syncPatch.enabled !== undefined
+          ? params.syncPatch.enabled
+          : Boolean(current.cuttingSheetSync.enabled),
+      totalRows: nextProductionRows.length,
+      cuttingRowCount,
+      outputRowCount,
+      packingRowCount,
+      totalCuttingQty,
+      totalOutputQty,
+      totalPackingQty,
+      addedCount: diff.addedCount,
+      editedCount: diff.editedCount,
+      deletedCount: diff.deletedCount,
+      unchangedCount: diff.unchangedCount,
+      unmappedHeaders: (params.unmappedHeaders ?? []).slice(0, 60),
+      validationIssues: (params.validationIssues ?? []).slice(0, MAX_PERSISTED_VALIDATION_ISSUES),
+    };
+  } else {
+    nextProductionSyncSummary = {
+      ...nextProductionSyncSummary,
+      lastSyncedAtIso:
+        params.syncPatch.lastCheckedAtIso ??
+        nextProductionSyncSummary.lastSyncedAtIso ??
+        current.cuttingSheetSync.lastCheckedAtIso,
+      autoSyncEnabled:
+        params.syncPatch.enabled !== undefined
+          ? params.syncPatch.enabled
+          : Boolean(current.cuttingSheetSync.enabled),
+    };
+  }
+
   const allSheetEntries = nextEntries.filter((e) => e.source === 'sheet');
   const totalSheetQty = allSheetEntries.reduce((sum, e) => sum + e.cuttingQty, 0);
   const outputEnteredRecords = nextRecords.filter(
@@ -848,6 +1082,7 @@ export function applySyncedCuttingToState(
     lastOutputTotalQty: totalOutputQty,
     lastPackingMatchedCount: packingEnteredRecords.length,
     lastPackingTotalQty: totalPackingQty,
+    productionSyncSummary: nextProductionSyncSummary,
     logs: nextLogs,
   };
 
@@ -865,6 +1100,7 @@ export function applySyncedCuttingToState(
   const hasRealChange =
     params.replaceSheetEntries ||
     recordsModified ||
+    productionRowsModified ||
     hashChanged ||
     statusChanged ||
     params.logEntry?.status === 'Updated' ||
@@ -874,9 +1110,12 @@ export function applySyncedCuttingToState(
     ...current,
     records: nextRecords,
     cuttingEntries: nextEntries,
+    productionRows: nextProductionRows,
     hasCustomEdits:
-      params.replaceSheetEntries || recordsModified ? true : current.hasCustomEdits,
-    updatedAtIso: hasRealChange ? new Date().toISOString() : current.updatedAtIso,
+      params.replaceSheetEntries || recordsModified || productionRowsModified
+        ? true
+        : current.hasCustomEdits,
+    updatedAtIso: hasRealChange ? nowIso : current.updatedAtIso,
     cuttingSheetSync: nextSync,
   };
 }
@@ -959,6 +1198,7 @@ export function applySnapshotRestoreToState(
     meta: MasterPlanMeta;
     records: PlanningRecord[];
     cuttingEntries?: DailyCuttingEntry[];
+    productionRows?: NormalizedProductionRow[];
     referenceDateIso?: string;
     reminders?: Partial<ReminderWorkspaceState>;
     siteConfig?: Partial<WebsiteControlConfig>;
@@ -977,6 +1217,9 @@ export function applySnapshotRestoreToState(
     cuttingEntries: Array.isArray(snapshot.cuttingEntries)
       ? snapshot.cuttingEntries
       : current.cuttingEntries,
+    productionRows: Array.isArray(snapshot.productionRows)
+      ? snapshot.productionRows
+      : (current.productionRows ?? []),
     referenceDateIso: snapshot.referenceDateIso || current.referenceDateIso,
     hasCustomEdits: true,
     updatedAtIso: new Date().toISOString(),

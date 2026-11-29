@@ -13,6 +13,9 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -30,13 +33,17 @@ import type {
   FactoryName,
   OrderStatus,
 } from '../shared/plannerTypes.ts';
-import { CUTTING_SYNC_INTERVAL_OPTIONS } from '../shared/cuttingSheetTypes.ts';
+import {
+  CUTTING_SYNC_INTERVAL_OPTIONS,
+  DEFAULT_PRODUCTION_SYNC_SUMMARY,
+} from '../shared/cuttingSheetTypes.ts';
 import type {
   CuttingSheetLinkRole,
   CuttingSheetLinkScope,
   CuttingSheetSyncConfig,
   CuttingSheetSyncMode,
   FactorySheetUrlMap,
+  NormalizedProductionRow,
 } from '../shared/cuttingSheetTypes.ts';
 
 interface DailyCuttingEntryViewProps {
@@ -45,6 +52,7 @@ interface DailyCuttingEntryViewProps {
   cuttingEntries: DailyCuttingEntry[];
   referenceDateIso: string;
   cuttingSheetSync: CuttingSheetSyncConfig;
+  productionRows?: NormalizedProductionRow[];
   onSaveCuttingSheetConfig: (
     patch: Partial<
       Pick<
@@ -100,6 +108,7 @@ export function DailyCuttingEntryView({
   cuttingEntries,
   referenceDateIso,
   cuttingSheetSync,
+  productionRows = [],
   onSaveCuttingSheetConfig,
   onRemoveCuttingSheetLink,
   onSyncCuttingSheetNow,
@@ -167,6 +176,9 @@ export function DailyCuttingEntryView({
     )
   );
   const [showSyncLogs, setShowSyncLogs] = useState(false);
+  const [showNormalizedRows, setShowNormalizedRows] = useState(false);
+  const [normalizedSearch, setNormalizedSearch] = useState('');
+  const [normalizedFactoryFilter, setNormalizedFactoryFilter] = useState<'ALL' | FactoryName>('ALL');
   const [savingConfig, setSavingConfig] = useState(false);
   const [syncingNow, setSyncingNow] = useState(false);
   const [uploadingFile, setUploadingFile] = useState(false);
@@ -708,6 +720,57 @@ export function DailyCuttingEntryView({
     }
     return map;
   }, [cuttingEntries]);
+
+  const productionSummary = cuttingSheetSync.productionSyncSummary || DEFAULT_PRODUCTION_SYNC_SUMMARY;
+  const lastSyncedIso =
+    productionSummary.lastSyncedAtIso ||
+    cuttingSheetSync.lastUpdatedAtIso ||
+    cuttingSheetSync.lastCheckedAtIso;
+  const isAutoSyncOn = Boolean(cuttingSheetSync.enabled && savedLinksList.length > 0);
+  const cuttingRowCount =
+    productionSummary.cuttingRowCount ||
+    productionRows.filter((r) => r.cuttingQty !== null).length ||
+    sheetSyncedCount;
+  const outputRowCount =
+    productionSummary.outputRowCount ||
+    productionRows.filter((r) => r.outputQty !== null).length ||
+    (cuttingSheetSync.lastOutputMatchedCount ?? 0);
+  const packingRowCount =
+    productionSummary.packingRowCount ||
+    productionRows.filter((r) => r.packingQty !== null).length ||
+    (cuttingSheetSync.lastPackingMatchedCount ?? 0);
+  const cuttingTotalQty = productionSummary.totalCuttingQty || cuttingSheetSync.lastTotalQty || 0;
+  const outputTotalQty =
+    productionSummary.totalOutputQty || (cuttingSheetSync.lastOutputTotalQty ?? 0);
+  const packingTotalQty =
+    productionSummary.totalPackingQty || (cuttingSheetSync.lastPackingTotalQty ?? 0);
+  const validationIssues = productionSummary.validationIssues || [];
+  const unmappedHeaders = productionSummary.unmappedHeaders || [];
+
+  const filteredNormalizedRows = useMemo(() => {
+    const q = normalizedSearch.trim().toLowerCase();
+    return [...productionRows]
+      .filter((r) => {
+        if (normalizedFactoryFilter !== 'ALL' && r.factory !== normalizedFactoryFilter) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          r.dateIso.toLowerCase().includes(q) ||
+          r.factory.toLowerCase().includes(q) ||
+          r.line.toLowerCase().includes(q) ||
+          r.style.toLowerCase().includes(q) ||
+          r.po.toLowerCase().includes(q) ||
+          r.pgNumber.toLowerCase().includes(q) ||
+          r.key.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (a.dateIso !== b.dateIso) return b.dateIso.localeCompare(a.dateIso);
+        if (a.factory !== b.factory) return a.factory.localeCompare(b.factory);
+        return a.line.localeCompare(b.line);
+      });
+  }, [productionRows, normalizedFactoryFilter, normalizedSearch]);
 
   const [pgScopeFilter, setPgScopeFilter] = useState<'synced_or_filled' | 'all'>('synced_or_filled');
 
@@ -1467,66 +1530,286 @@ export function DailyCuttingEntryView({
           </div>
         </div>
 
-        {/* Sharing Guide & Live Sync Status Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-3 text-xs bg-slate-950/40 border border-slate-800/80 rounded-xl px-3.5 py-2.5">
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
-            <span className="inline-flex items-center gap-1.5">
-              {cuttingSheetSync.lastStatus === 'Error' ? (
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              ) : (
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              )}
-              <span className="text-slate-300">Status:</span>
-              <span className="font-semibold text-white">{cuttingSheetSync.lastStatus}</span>
-            </span>
-            <span className="text-slate-300">
-              Synced Entries:{' '}
-              <strong className="font-mono text-white">
-                {sheetSyncedCount.toLocaleString()}
-              </strong>
-            </span>
-            <span className="text-slate-300">
-              Synced Cut Qty:{' '}
-              <strong className="font-mono text-emerald-300">
-                {cuttingSheetSync.lastTotalQty.toLocaleString()} pcs
-              </strong>
-            </span>
-            <span className="text-slate-300">
-              Synced Output:{' '}
-              <strong className="font-mono text-teal-300">
-                {(cuttingSheetSync.lastOutputTotalQty ?? 0).toLocaleString()} pcs (
-                {cuttingSheetSync.lastOutputMatchedCount ?? 0})
-              </strong>
-            </span>
-            <span className="text-slate-300">
-              Synced Packing:{' '}
-              <strong className="font-mono text-cyan-300">
-                {(cuttingSheetSync.lastPackingTotalQty ?? 0).toLocaleString()} pcs (
-                {cuttingSheetSync.lastPackingMatchedCount ?? 0})
-              </strong>
-            </span>
-            {cuttingSheetSync.lastCheckedAtIso && (
-              <span className="text-slate-400">
-                Last Checked:{' '}
-                <span className="font-mono text-slate-200">
-                  {new Date(cuttingSheetSync.lastCheckedAtIso).toLocaleString()}
-                </span>
+        {/* Live Sync Status Strip & Separated Cutting/Output/Packing Counts */}
+        <div className="bg-slate-950/45 border border-slate-800/80 rounded-xl px-3.5 py-3 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md border text-[11px] font-semibold ${
+                  isAutoSyncOn
+                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                    : 'bg-slate-800/80 border-slate-700 text-slate-300'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    isAutoSyncOn ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
+                  }`}
+                />
+                {isAutoSyncOn ? 'Auto-Sync ON (45s Live Check)' : 'Auto-Sync OFF'}
               </span>
-            )}
+
+              <span className="inline-flex items-center gap-1.5">
+                {cuttingSheetSync.lastStatus === 'Error' ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                )}
+                <span className="text-slate-300">Status:</span>
+                <span className="font-semibold text-white">{cuttingSheetSync.lastStatus}</span>
+              </span>
+
+              <span className="text-slate-300">
+                Last Synced:{' '}
+                <strong className="font-mono text-slate-100">
+                  {lastSyncedIso ? new Date(lastSyncedIso).toLocaleString() : 'Not synced yet'}
+                </strong>
+              </span>
+
+              {(productionSummary.totalRows > 0 ||
+                productionSummary.addedCount +
+                  productionSummary.editedCount +
+                  productionSummary.deletedCount >
+                  0) && (
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 font-mono text-[11px] text-slate-200">
+                  Diff: <span className="text-emerald-300">+{productionSummary.addedCount}</span> ·{' '}
+                  <span className="text-amber-300">~{productionSummary.editedCount}</span> ·{' '}
+                  <span className="text-rose-300">-{productionSummary.deletedCount}</span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleTriggerSyncNow}
+                disabled={syncingNow || savingConfig}
+                className="h-8 px-3 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <RefreshCw className={`w-3 h-3 ${syncingNow ? 'animate-spin' : ''}`} />
+                <span>{syncingNow ? 'Syncing...' : 'Sync Now'}</span>
+              </button>
+
+              {productionRows.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowNormalizedRows((v) => !v)}
+                  className="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-cyan-200 cursor-pointer transition-colors"
+                >
+                  {showNormalizedRows
+                    ? 'Hide Synced Rows'
+                    : `Synced Rows (${productionRows.length})`}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowSyncLogs((v) => !v)}
+                className="h-8 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-slate-300 hover:text-white cursor-pointer transition-colors"
+              >
+                {showSyncLogs ? 'Hide Logs' : `Sync Logs (${cuttingSheetSync.logs.length})`}
+              </button>
+            </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowSyncLogs((v) => !v)}
-            className="text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
-          >
-            {showSyncLogs ? 'Hide Sync Logs' : `View Sync Logs (${cuttingSheetSync.logs.length})`}
-          </button>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-800/70">
+            <div className="bg-slate-900/75 border border-emerald-800/50 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-300">Cutting Synced</span>
+              <span className="font-mono text-xs font-semibold text-emerald-300">
+                {cuttingRowCount.toLocaleString()} rows · {cuttingTotalQty.toLocaleString()} pcs
+              </span>
+            </div>
+            <div className="bg-slate-900/75 border border-teal-800/50 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-300">Output (Sewing) Synced</span>
+              <span className="font-mono text-xs font-semibold text-teal-300">
+                {outputRowCount.toLocaleString()} rows · {outputTotalQty.toLocaleString()} pcs
+              </span>
+            </div>
+            <div className="bg-slate-900/75 border border-cyan-800/50 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-300">Packing Synced</span>
+              <span className="font-mono text-xs font-semibold text-cyan-300">
+                {packingRowCount.toLocaleString()} rows · {packingTotalQty.toLocaleString()} pcs
+              </span>
+            </div>
+          </div>
         </div>
+
+        {/* Data Validation & Mismatch Alert Panel */}
+        {(validationIssues.length > 0 || unmappedHeaders.length > 0) ? (
+          <div className="bg-amber-950/45 border border-amber-700/70 rounded-xl p-3.5 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-amber-200">
+                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>
+                  Sheet Validation &amp; Mismatch Alerts ({validationIssues.length} issue
+                  {validationIssues.length === 1 ? '' : 's'}
+                  {unmappedHeaders.length > 0
+                    ? ` · ${unmappedHeaders.length} unmapped header${unmappedHeaders.length === 1 ? '' : 's'}`
+                    : ''}
+                  )
+                </span>
+              </div>
+              <span className="text-[11px] text-amber-300/90">
+                Exact header mapping &amp; composite key (date_line_style_po) active
+              </span>
+            </div>
+
+            {unmappedHeaders.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-amber-300 font-medium">Unmapped Headers Detected:</span>
+                {unmappedHeaders.map((hdr) => (
+                  <span
+                    key={hdr}
+                    className="px-2 py-0.5 rounded bg-amber-900/60 border border-amber-700/70 font-mono text-amber-100"
+                  >
+                    {hdr}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {validationIssues.length > 0 && (
+              <div className="max-h-44 overflow-y-auto bg-slate-950/70 border border-amber-800/60 rounded-lg divide-y divide-slate-800/80">
+                {validationIssues.slice(0, 40).map((issue) => (
+                  <div
+                    key={issue.id}
+                    className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-semibold uppercase text-[10px] ${
+                          issue.reason === 'missing_date'
+                            ? 'bg-rose-900/70 text-rose-200 border border-rose-700/60'
+                            : issue.reason === 'invalid_number'
+                              ? 'bg-amber-900/70 text-amber-200 border border-amber-700/60'
+                              : 'bg-slate-800 text-slate-200 border border-slate-700'
+                        }`}
+                      >
+                        {issue.reason.replace(/_/g, ' ')}
+                      </span>
+                      <span className="font-mono text-slate-300">
+                        {issue.sheetLabel} · Row {issue.rowNumber}
+                        {issue.columnName ? ` · [${issue.columnName}]` : ''}
+                      </span>
+                      <span className="text-slate-100">{issue.message}</span>
+                    </div>
+                    {issue.rawSnippet && (
+                      <code className="text-[10px] text-amber-200 bg-slate-900 px-1.5 py-0.5 rounded border border-slate-800 max-w-xs truncate">
+                        {issue.rawSnippet}
+                      </code>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (productionSummary.totalRows > 0 || productionRows.length > 0) ? (
+          <div className="bg-emerald-950/35 border border-emerald-800/60 rounded-xl px-3.5 py-2 text-xs flex flex-wrap items-center justify-between gap-2 text-emerald-200">
+            <span className="inline-flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                All{' '}
+                <strong className="font-mono text-white">
+                  {Math.max(productionSummary.totalRows, productionRows.length).toLocaleString()}
+                </strong>{' '}
+                normalized rows passed header mapping, <code className="text-emerald-100">YYYY-MM-DD</code> date normalization &amp; numeric validation.
+              </span>
+            </span>
+            <span className="font-mono text-[11px] text-emerald-300/90">
+              Key: date_line_style_po
+            </span>
+          </div>
+        ) : null}
+
+        {showNormalizedRows && productionRows.length > 0 && (
+          <div className="bg-slate-950/75 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-white">
+                Normalized Synced Production Rows ({filteredNormalizedRows.length} of{' '}
+                {productionRows.length})
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={normalizedSearch}
+                    onChange={(e) => setNormalizedSearch(e.target.value)}
+                    placeholder="Filter date, line, style, PO..."
+                    className="h-8 pl-8 pr-2.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                  />
+                </div>
+                <select
+                  aria-label="Filter synced rows by factory"
+                  value={normalizedFactoryFilter}
+                  onChange={(e) =>
+                    setNormalizedFactoryFilter(e.target.value as 'ALL' | FactoryName)
+                  }
+                  className="h-8 px-2.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                >
+                  <option value="ALL">All Factories</option>
+                  {ALLOWED_FACTORIES.map((fac) => (
+                    <option key={fac} value={fac}>
+                      {fac}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="max-h-72 overflow-auto border border-slate-800 rounded-lg">
+              <table className="w-full text-left border-collapse text-[11px]">
+                <thead className="bg-slate-900 sticky top-0 text-slate-300 uppercase tracking-wider text-[10px]">
+                  <tr>
+                    <th className="py-2 px-2.5">Date</th>
+                    <th className="py-2 px-2.5">Factory</th>
+                    <th className="py-2 px-2.5">Line</th>
+                    <th className="py-2 px-2.5">Style</th>
+                    <th className="py-2 px-2.5">PO</th>
+                    <th className="py-2 px-2.5">PG#</th>
+                    <th className="py-2 px-2.5 text-right text-emerald-300">Cutting</th>
+                    <th className="py-2 px-2.5 text-right text-teal-300">Output</th>
+                    <th className="py-2 px-2.5 text-right text-cyan-300">Packing</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80 text-slate-200">
+                  {filteredNormalizedRows.slice(0, 200).map((row) => (
+                    <tr key={row.key} className="hover:bg-slate-900/60">
+                      <td className="py-1.5 px-2.5 font-mono whitespace-nowrap">{row.dateIso}</td>
+                      <td className="py-1.5 px-2.5 font-semibold whitespace-nowrap">
+                        {row.factory || '—'}
+                      </td>
+                      <td className="py-1.5 px-2.5 font-mono whitespace-nowrap">{row.line || '—'}</td>
+                      <td className="py-1.5 px-2.5 max-w-[160px] truncate">{row.style || '—'}</td>
+                      <td className="py-1.5 px-2.5 font-mono whitespace-nowrap">{row.po || '—'}</td>
+                      <td className="py-1.5 px-2.5 font-mono whitespace-nowrap">
+                        {row.pgNumber || '—'}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono font-semibold text-emerald-300">
+                        {row.cuttingQty !== null ? row.cuttingQty.toLocaleString() : '—'}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono font-semibold text-teal-300">
+                        {row.outputQty !== null ? row.outputQty.toLocaleString() : '—'}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono font-semibold text-cyan-300">
+                        {row.packingQty !== null ? row.packingQty.toLocaleString() : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {filteredNormalizedRows.length > 200 && (
+              <div className="text-[11px] text-slate-400">
+                Showing first 200 of {filteredNormalizedRows.length} matching rows. Use search or factory filter to narrow down.
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="text-[11px] text-slate-300 flex flex-wrap items-center justify-between gap-2">
           <span>
-            Online Link Tip: Works with <strong className="text-white">SharePoint / OneDrive Excel</strong> (<code className="bg-slate-800 px-1.5 py-0.5 rounded text-blue-200">Anyone with the link</code>) and <strong className="text-white">Google Sheets</strong>. Automatically collects <strong className="text-white">PG# Order Qty, Cutting Input, Cutting Output, Output Qty, Packing Qty,</strong> and <strong className="text-white">Daily Target</strong> from linked sheets.
+            Online Link Tip: Works with <strong className="text-white">SharePoint / OneDrive Excel</strong> (<code className="bg-slate-800 px-1.5 py-0.5 rounded text-blue-200">Anyone with the link</code>) and <strong className="text-white">Google Sheets</strong>. Dynamically matches exact column headers for <strong className="text-white">Cutting, Output, Packing, Order Qty,</strong> and <strong className="text-white">Daily Target</strong>.
           </span>
         </div>
 
