@@ -6,12 +6,14 @@ interface ConnectionStatusBadgeProps {
   status: SyncConnectionState;
   lastSyncedAt?: string | null;
   retryInSeconds?: number | null;
+  offlineHasCache?: boolean;
 }
 
 export function ConnectionStatusBadge({
   status,
   lastSyncedAt = null,
   retryInSeconds = null,
+  offlineHasCache = false,
 }: ConnectionStatusBadgeProps) {
   const config =
     status === 'syncing'
@@ -19,7 +21,9 @@ export function ConnectionStatusBadge({
           label: 'Syncing',
           pillClass: 'border-cyan-200 bg-cyan-50/90 text-cyan-900',
           dotClass: 'bg-cyan-600',
-          title: 'Checking for updated planning data...',
+          title: lastSyncedAt
+            ? `Syncing updated Master Plan data... Last Updated: ${lastSyncedAt}`
+            : 'Checking for updated planning data...',
         }
       : status === 'reconnecting'
         ? {
@@ -29,21 +33,25 @@ export function ConnectionStatusBadge({
                 : 'Reconnecting',
             pillClass: 'border-amber-300/90 bg-amber-50/95 text-amber-900',
             dotClass: 'bg-amber-500 animate-pulse',
-            title: 'Server is waking up or temporarily unreachable. Reconnecting automatically...',
+            title: lastSyncedAt
+              ? `Server is waking up or temporarily unreachable. Reconnecting automatically... Last Updated: ${lastSyncedAt}`
+              : 'Server is waking up or temporarily unreachable. Reconnecting automatically...',
           }
         : status === 'offline'
           ? {
               label: 'Offline',
               pillClass: 'border-rose-200 bg-rose-50/95 text-rose-800',
               dotClass: 'bg-rose-500',
-              title: 'No network connection. Background sync will resume automatically when online.',
+              title: offlineHasCache
+                ? `Offline Mode — Showing saved local snapshot${lastSyncedAt ? ` (Last Updated: ${lastSyncedAt})` : ''}. Sync resumes automatically when internet returns.`
+                : 'No network connection. Background sync will resume automatically when online.',
             }
           : {
               label: 'Connected',
               pillClass: 'border-emerald-200/90 bg-white/95 text-slate-700',
               dotClass: 'bg-emerald-500',
               title: lastSyncedAt
-                ? `Server connected · Last synced at ${lastSyncedAt}`
+                ? `Online · Last Updated: ${lastSyncedAt}`
                 : 'Server connection active (15s smart background sync)',
             };
 

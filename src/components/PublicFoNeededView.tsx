@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'react';
-import { FileSpreadsheet, RefreshCw } from 'lucide-react';
+import { FileSpreadsheet, RefreshCw, WifiOff } from 'lucide-react';
 import { formatDisplayDate } from '../shared/plannerTypes.ts';
 import type { FactoryName, PublicFoNeededResponse } from '../shared/plannerTypes.ts';
 import { apiUrl } from '../lib/apiBase.ts';
+import { isBrowserOffline } from '../lib/syncClient.ts';
 
 interface PublicFoNeededViewProps {
   data: PublicFoNeededResponse | null;
@@ -10,6 +11,8 @@ interface PublicFoNeededViewProps {
   error: string | null;
   selectedFactory: FactoryName | null;
   onRetry: () => void;
+  isOffline?: boolean;
+  cachedAtLabel?: string | null;
 }
 
 function getFoStatusBadgeClass(status: 'Pending' | 'Under Process' | 'Completed'): string {
@@ -28,6 +31,8 @@ export function PublicFoNeededView({
   error,
   selectedFactory,
   onRetry,
+  isOffline = false,
+  cachedAtLabel = null,
 }: PublicFoNeededViewProps) {
   const [scopeMode, setScopeMode] = useState<'ALL' | 'SELECTED_FACTORY'>('ALL');
   const [downloadingXlsx, setDownloadingXlsx] = useState(false);
@@ -68,6 +73,10 @@ export function PublicFoNeededView({
   }, [visibleRows]);
 
   const handleDownloadExcel = async () => {
+    if (isOffline || isBrowserOffline()) {
+      setDownloadError('Excel (.xlsx) export requires an active internet connection.');
+      return;
+    }
     setDownloadingXlsx(true);
     setDownloadError(null);
     try {
@@ -120,6 +129,28 @@ export function PublicFoNeededView({
     );
   }
 
+  if (!data && isOffline) {
+    return (
+      <div className="ct-surface border-amber-200 rounded-2xl p-6 space-y-3">
+        <div className="flex items-center gap-2 text-sm font-semibold text-amber-900">
+          <WifiOff className="w-4 h-4 text-amber-700 shrink-0" />
+          <span>FO Needed Checklist Not Yet Saved Offline</span>
+        </div>
+        <p className="text-xs text-slate-600 leading-relaxed">
+          You are currently offline and no local FO Needed snapshot has been cached on this device yet. Connect to the internet once to load and save the checklist for offline viewing.
+        </p>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="px-4 py-2 rounded-lg bg-gradient-to-r from-[#0a1633] to-teal-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>Retry Connection</span>
+        </button>
+      </div>
+    );
+  }
+
   if (error && !data) {
     return (
       <div className="ct-surface border-red-200 rounded-2xl p-6 space-y-3">
@@ -150,8 +181,18 @@ export function PublicFoNeededView({
       {/* Optional Read-Only Scope Switcher preserving selectedFactory in parent state */}
       <div className="ct-surface rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="text-slate-600">
-          Read-only view synchronized live with Control Tower&apos;s{' '}
-          <span className="font-semibold text-slate-900">Selected FO Needed Checklist</span>.
+          {isOffline ? (
+            <span>
+              Viewing saved offline{' '}
+              <span className="font-semibold text-slate-900">Selected FO Needed Checklist</span>
+              {cachedAtLabel ? ` · Last Updated: ${cachedAtLabel}` : ''}. Newer server changes will sync automatically when online.
+            </span>
+          ) : (
+            <span>
+              Read-only view synchronized live with Control Tower&apos;s{' '}
+              <span className="font-semibold text-slate-900">Selected FO Needed Checklist</span>.
+            </span>
+          )}
         </div>
 
         {selectedFactory && (

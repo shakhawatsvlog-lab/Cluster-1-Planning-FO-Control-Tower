@@ -1,5 +1,5 @@
 export const DEFAULT_BACKEND_URL =
-  'https://cluster-1-planning-fo-control-tower-9b844.containers.snapdeploy.app';
+  'https://cluster-1-planning-fo-control-tower.shakhawatsvlog.workers.dev';
 
 export const DEFAULT_FRONTEND_URL =
   'https://shakhawatsvlog-lab.github.io/Cluster-1-Planning-FO-Control-Tower';

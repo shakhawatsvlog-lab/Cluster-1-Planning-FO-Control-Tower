@@ -362,7 +362,6 @@ export async function checkRateLimitWorker(
 // =========================================================================
 const DEFAULT_ALLOWED_ORIGINS = [
   'https://shakhawatsvlog-lab.github.io',
-  'https://cluster-1-planning-fo-control-tower-9b844.containers.snapdeploy.app',
 ];
 
 export function getAllowedCorsOriginsWorker(request: Request, env: WorkerEnv): Set<string> {

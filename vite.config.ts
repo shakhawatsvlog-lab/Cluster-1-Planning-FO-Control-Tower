@@ -18,18 +18,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'prompt',
-        includeAssets: [
-          'apple-touch-icon.png',
-          'icon.svg',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-          'master-plan-apple-touch-icon.png',
-          'master-plan-icon.svg',
-          'master-plan-192x192.png',
-          'master-plan-512x512.png',
-          'master-plan-maskable-512x512.png',
-        ],
+        includeAssets: [],
         manifest: {
           id: APP_BASE,
           name: 'Alex Apparels — Cluster 1 Control Tower',
@@ -63,8 +52,10 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,webp,woff,woff2,webmanifest}'],
+          navigateFallback: `${APP_BASE}index.html`,
           navigateFallbackDenylist: [/^\/api/, /^\/Cluster-1-Planning-FO-Control-Tower\/api/],
           runtimeCaching: [
             {

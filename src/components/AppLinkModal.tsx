@@ -14,7 +14,7 @@ import {
 import type { FactoryName } from '../shared/plannerTypes.ts';
 import type { NavTab } from './Sidebar.tsx';
 import { usePWAInstall } from '../hooks/usePWAInstall.ts';
-import { DEFAULT_BACKEND_URL, stripTrailingSlashes } from '../lib/apiBase.ts';
+import { DEFAULT_FRONTEND_URL, stripTrailingSlashes } from '../lib/apiBase.ts';
 
 interface AppLinkModalProps {
   open: boolean;
@@ -74,7 +74,7 @@ export function resolveBaseAppLinks(appUrlFromServer: string): {
   const serverOrigin =
     appUrlFromServer && /^https?:\/\//i.test(appUrlFromServer)
       ? stripTrailingSlashes(appUrlFromServer)
-      : stripTrailingSlashes(DEFAULT_BACKEND_URL);
+      : stripTrailingSlashes(DEFAULT_FRONTEND_URL);
 
   const currentOrigin = clientOrigin || serverOrigin;
   const isDevHost = /^https:\/\/ais-dev-/i.test(currentOrigin);

@@ -200,8 +200,8 @@ function getZonedDateTime(timeZone: string): {
   }
 }
 
-const DEFAULT_PUBLIC_BACKEND_URL =
-  'https://cluster-1-planning-fo-control-tower.shakhawatsvlog.workers.dev';
+const DEFAULT_PUBLIC_FRONTEND_URL =
+  'https://shakhawatsvlog-lab.github.io/Cluster-1-Planning-FO-Control-Tower';
 
 function getAppPublicUrl(req?: express.Request): string {
   const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
@@ -219,7 +219,7 @@ function getAppPublicUrl(req?: express.Request): string {
       return `${proto}://${host}`.replace(/\/+$/, '');
     }
   }
-  return DEFAULT_PUBLIC_BACKEND_URL;
+  return DEFAULT_PUBLIC_FRONTEND_URL;
 }
 
 function requireAdmin(req: express.Request, res: express.Response): boolean {

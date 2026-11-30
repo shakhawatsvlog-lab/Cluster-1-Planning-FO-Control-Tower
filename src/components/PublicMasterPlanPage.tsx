@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, RefreshCw } from 'lucide-react';
+import { AlertCircle, ArrowLeft, Clock, RefreshCw, WifiOff } from 'lucide-react';
 import { formatDisplayDate } from '../shared/plannerTypes.ts';
 import type {
   FactoryName,
@@ -36,13 +36,25 @@ import {
 import { SiteFooter } from './SiteFooter.tsx';
 import { usePWAInstall } from '../hooks/usePWAInstall.ts';
 import { apiUrl } from '../lib/apiBase.ts';
+import {
+  formatOfflineTimestamp,
+  getAllCachedFactorySnapshots,
+  getLatestPublicMasterPlanSnapshot,
+  getPublicFoNeededSnapshot,
+  getPublicMasterPlanSnapshot,
+  isValidFactoryName,
+  isValidPublicFoNeededResponse,
+  isValidPublicMasterPlanResponse,
+  savePublicFoNeededSnapshot,
+  savePublicMasterPlanSnapshot,
+  type CachedFactoryMasterPlanSnapshot,
+} from '../lib/masterPlanOfflineStore.ts';
 import { buildRouteHref } from '../lib/routes.ts';
 import {
   BACKGROUND_SYNC_INTERVAL_MS,
   HttpStatusError,
   SYNC_FOCUS_COOLDOWN_MS,
   SYNC_REQUEST_TIMEOUT_MS,
-  formatCurrentTimeLabel,
   getProgressiveBackoffDelayMs,
   isBrowserOffline,
   isColdStartOrNetworkFailure,
@@ -89,6 +101,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
 
   const [meta, setMeta] = useState<MasterPlanMeta | null>(null);
   const [factories, setFactories] = useState<FactoryName[]>([]);
+  const [cachedFactories, setCachedFactories] = useState<FactoryName[]>([]);
   const [selectedFactory, setSelectedFactory] = useState<FactoryName | null>(null);
   const [records, setRecords] = useState<PublicMasterPlanRecord[]>([]);
   const [cuttingSheetSummary, setCuttingSheetSummary] = useState<
@@ -99,6 +112,9 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
   );
   const [companyName, setCompanyName] = useState('Alex Apparels');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [hasOfflineCache, setHasOfflineCache] = useState(false);
+  const [offlineFirstUseEmpty, setOfflineFirstUseEmpty] = useState(false);
+  const [offlineSwitchNotice, setOfflineSwitchNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [switchingFactory, setSwitchingFactory] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -114,6 +130,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
   const [foNeededData, setFoNeededData] = useState<PublicFoNeededResponse | null>(null);
   const [foNeededLoading, setFoNeededLoading] = useState(false);
   const [foNeededError, setFoNeededError] = useState<string | null>(null);
+  const [foCachedAtLabel, setFoCachedAtLabel] = useState<string | null>(null);
 
   // Branded in-app splash screen lifecycle
   const [splashPhase, setSplashPhase] = useState<'showing' | 'fading' | 'done'>('showing');
@@ -137,6 +154,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
   const selectedFactoryRef = useRef<FactoryName | null>(null);
   const wakeupActiveRef = useRef(false);
   const recordsCountRef = useRef(0);
+  const hasOfflineCacheRef = useRef(false);
   const lastMasterVersionRef = useRef<string | null>(null);
   const lastFoVersionRef = useRef<string | null>(null);
   const bgSyncInFlightRef = useRef(false);
@@ -157,6 +175,10 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
   useEffect(() => {
     recordsCountRef.current = records.length;
   }, [records.length]);
+
+  useEffect(() => {
+    hasOfflineCacheRef.current = hasOfflineCache;
+  }, [hasOfflineCache]);
 
   // Isolate document PWA manifest, title, and Apple touch metadata strictly to Alpine Master Plan
   useEffect(() => {
@@ -247,7 +269,48 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
     setRetryInSeconds(null);
   }, []);
 
+  const refreshCachedFactoryList = useCallback(async () => {
+    const all = await getAllCachedFactorySnapshots();
+    if (!mountedRef.current) return;
+    setCachedFactories(all.map((s) => s.selectedFactory));
+  }, []);
+
+  const applyCachedMasterPlanSnapshot = useCallback(
+    (snapshot: CachedFactoryMasterPlanSnapshot, knownCachedFactories?: FactoryName[]) => {
+      const savedLabel = formatOfflineTimestamp(snapshot.cachedAtMs || snapshot.cachedAtIso);
+
+      setMeta(snapshot.meta);
+      if (snapshot.availableFactories.length > 0) {
+        setFactories(snapshot.availableFactories);
+      }
+      if (knownCachedFactories) {
+        setCachedFactories(knownCachedFactories);
+      }
+      setSelectedFactory(snapshot.selectedFactory);
+      selectedFactoryRef.current = snapshot.selectedFactory;
+      syncFactoryQueryParam(snapshot.selectedFactory);
+      setRecords(snapshot.records);
+      recordsCountRef.current = snapshot.records.length;
+      setCuttingSheetSummary(snapshot.cuttingSheetSummary);
+      if (snapshot.referenceDateIso) setReferenceDateIso(snapshot.referenceDateIso);
+      if (snapshot.branding?.companyName) setCompanyName(snapshot.branding.companyName);
+      lastMasterVersionRef.current = snapshot.updatedAtIso || null;
+      hasOfflineCacheRef.current = true;
+      setHasOfflineCache(true);
+      setOfflineFirstUseEmpty(false);
+      setLastSyncedAt(savedLabel);
+      setError(null);
+      setWakeupActive(false);
+      setLoading(false);
+      setInitialDataSettled(true);
+    },
+    []
+  );
+
   const fetchPublicFoNeeded = useCallback(async (quiet = false): Promise<boolean> => {
+    if (isBrowserOffline()) {
+      return false;
+    }
     if (foAbortControllerRef.current) {
       foAbortControllerRef.current.abort();
     }
@@ -273,16 +336,26 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
         throw new HttpStatusError(res.status, `Unable to fetch FO Needed (${res.status})`);
       }
 
-      const data = (await res.json()) as PublicFoNeededResponse;
+      const rawData: unknown = await res.json();
+      if (!isValidPublicFoNeededResponse(rawData)) {
+        throw new Error('Received invalid FO Needed payload from server.');
+      }
+      const saved = await savePublicFoNeededSnapshot(rawData);
       if (!mountedRef.current) return true;
-      setFoNeededData(data);
-      lastFoVersionRef.current = data.updatedAtIso || null;
+
+      const validatedData = saved?.data ?? rawData;
+      setFoNeededData(validatedData);
+      lastFoVersionRef.current = validatedData.updatedAtIso || null;
+      setFoCachedAtLabel(
+        formatOfflineTimestamp(saved?.cachedAtMs ?? saved?.cachedAtIso ?? Date.now())
+      );
       setFoNeededError(null);
       return true;
     } catch (err) {
       if (controller.signal.aborted && !timedOut) return false;
+      if (!mountedRef.current) return false;
       if (isColdStartOrNetworkFailure(err)) {
-        if (recordsCountRef.current === 0) {
+        if (recordsCountRef.current === 0 && !hasOfflineCacheRef.current && !isBrowserOffline()) {
           setWakeupActive(true);
         }
         setConnectionStatus(isBrowserOffline() ? 'offline' : 'reconnecting');
@@ -306,6 +379,21 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
       targetFactory: string | null,
       mode: 'initial' | 'switch' | 'refresh' | 'silent'
     ): Promise<boolean> => {
+      if (isBrowserOffline()) {
+        setConnectionStatus('offline');
+        setLoading(false);
+        setSwitchingFactory(false);
+        setRefreshing(false);
+        if (mode === 'initial') {
+          if (!hasOfflineCacheRef.current) {
+            setOfflineFirstUseEmpty(true);
+            setWakeupActive(false);
+          }
+          setInitialDataSettled(true);
+        }
+        return false;
+      }
+
       const seq = ++requestSeqRef.current;
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
@@ -318,18 +406,14 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
         controller.abort();
       }, SYNC_REQUEST_TIMEOUT_MS);
 
-      if (mode === 'initial') {
+      if (mode === 'initial' && !hasOfflineCacheRef.current) {
         setLoading(true);
-        setConnectionStatus(isBrowserOffline() ? 'offline' : 'syncing');
       } else if (mode === 'switch') {
         setSwitchingFactory(true);
-        setConnectionStatus(isBrowserOffline() ? 'offline' : 'syncing');
       } else if (mode === 'refresh') {
         setRefreshing(true);
-        setConnectionStatus(isBrowserOffline() ? 'offline' : 'syncing');
-      } else {
-        setConnectionStatus(isBrowserOffline() ? 'offline' : 'syncing');
       }
+      setConnectionStatus('syncing');
 
       try {
         const query = targetFactory
@@ -353,35 +437,48 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
           throw new HttpStatusError(res.status, `Unable to fetch Master Plan (${res.status})`);
         }
 
-        const data = (await res.json()) as PublicMasterPlanResponse;
+        const rawData: unknown = await res.json();
         if (seq !== requestSeqRef.current || !mountedRef.current) return false;
 
-        const includedFactories = Array.isArray(data.meta?.factoriesIncluded)
-          ? data.meta.factoriesIncluded
-          : [];
-        const resolvedFactory =
-          data.selectedFactory ??
-          includedFactories[0] ??
-          data.records?.[0]?.factory ??
-          null;
-
-        setMeta(data.meta);
-        if (includedFactories.length > 0) {
-          setFactories(includedFactories);
+        if (!isValidPublicMasterPlanResponse(rawData)) {
+          throw new Error('Received incomplete Master Plan payload from server.');
         }
-        if (resolvedFactory) {
-          setSelectedFactory(resolvedFactory);
-          selectedFactoryRef.current = resolvedFactory;
-          syncFactoryQueryParam(resolvedFactory);
-        }
-        setRecords(Array.isArray(data.records) ? data.records : []);
-        setCuttingSheetSummary(data.cuttingSheetSummary);
-        if (data.referenceDateIso) setReferenceDateIso(data.referenceDateIso);
-        if (data.branding?.companyName) setCompanyName(data.branding.companyName);
 
-        lastMasterVersionRef.current = data.updatedAtIso || null;
+        // Persist atomically to IndexedDB BEFORE updating visible state; never store corrupted payloads
+        const savedSnapshot = await savePublicMasterPlanSnapshot(rawData);
+        if (!savedSnapshot) {
+          throw new Error('Unable to validate synced Master Plan snapshot.');
+        }
+        if (seq !== requestSeqRef.current || !mountedRef.current) return false;
+
+        setMeta(savedSnapshot.meta);
+        if (savedSnapshot.availableFactories.length > 0) {
+          setFactories(savedSnapshot.availableFactories);
+        }
+        setSelectedFactory(savedSnapshot.selectedFactory);
+        selectedFactoryRef.current = savedSnapshot.selectedFactory;
+        syncFactoryQueryParam(savedSnapshot.selectedFactory);
+        setRecords(savedSnapshot.records);
+        recordsCountRef.current = savedSnapshot.records.length;
+        setCuttingSheetSummary(savedSnapshot.cuttingSheetSummary);
+        if (savedSnapshot.referenceDateIso) {
+          setReferenceDateIso(savedSnapshot.referenceDateIso);
+        }
+        if (savedSnapshot.branding?.companyName) {
+          setCompanyName(savedSnapshot.branding.companyName);
+        }
+
+        hasOfflineCacheRef.current = true;
+        setHasOfflineCache(true);
+        setOfflineFirstUseEmpty(false);
+        setOfflineSwitchNotice(null);
+        void refreshCachedFactoryList();
+
+        lastMasterVersionRef.current = savedSnapshot.updatedAtIso || null;
         lastSyncCompletedMsRef.current = Date.now();
-        setLastSyncedAt(formatCurrentTimeLabel());
+        setLastSyncedAt(
+          formatOfflineTimestamp(savedSnapshot.cachedAtMs || savedSnapshot.cachedAtIso)
+        );
         setError(null);
         setWakeupActive(false);
         setConnectionStatus('connected');
@@ -394,15 +491,25 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
         if (!mountedRef.current) return false;
 
         if (isColdStartOrNetworkFailure(err)) {
-          // Only show full wake-up illustration if we have no loaded data yet; otherwise keep existing UI usable while reconnecting silently!
-          if (recordsCountRef.current === 0) {
-            setWakeupActive(true);
+          // Preserve loaded/cached data if available; never replace valid cached schedule with WakeupPanel!
+          if (!hasOfflineCacheRef.current && recordsCountRef.current === 0) {
+            if (isBrowserOffline()) {
+              setOfflineFirstUseEmpty(true);
+              setWakeupActive(false);
+            } else {
+              setWakeupActive(true);
+            }
           }
           setError(null);
           setConnectionStatus(isBrowserOffline() ? 'offline' : 'reconnecting');
         } else {
-          setWakeupActive(false);
-          setError(err instanceof Error ? err.message : 'Unable to load live Master Plan.');
+          // Preserve cached dataset on server 5xx / malformed JSON; only surface fatal error if no cached snapshot exists
+          if (!hasOfflineCacheRef.current && recordsCountRef.current === 0) {
+            setWakeupActive(false);
+            setError(err instanceof Error ? err.message : 'Unable to load live Master Plan.');
+          } else {
+            setConnectionStatus(isBrowserOffline() ? 'offline' : 'reconnecting');
+          }
         }
         return false;
       } finally {
@@ -417,7 +524,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
         }
       }
     },
-    [stopReconnectBackoff]
+    [refreshCachedFactoryList, stopReconnectBackoff]
   );
 
   // Progressive-backoff health probe loop when connection drops AFTER initial data loaded
@@ -478,6 +585,11 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
 
       if (isBrowserOffline()) {
         setConnectionStatus('offline');
+        if (!hasOfflineCacheRef.current && recordsCountRef.current === 0) {
+          setOfflineFirstUseEmpty(true);
+          setWakeupActive(false);
+          setLoading(false);
+        }
         return;
       }
 
@@ -526,16 +638,17 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
 
           if (!masterNeedsUpdate && !foNeedsUpdate) {
             lastSyncCompletedMsRef.current = Date.now();
-            setLastSyncedAt(formatCurrentTimeLabel());
             setConnectionStatus('connected');
+            setOfflineSwitchNotice(null);
             stopReconnectBackoff();
             return;
           }
 
+          const targetFactory = selectedFactoryRef.current ?? readInitialFactoryFromUrl();
           setConnectionStatus('syncing');
           const tasks: Promise<boolean>[] = [];
           if (masterNeedsUpdate) {
-            tasks.push(fetchFactoryMasterPlan(selectedFactoryRef.current, 'silent'));
+            tasks.push(fetchFactoryMasterPlan(targetFactory, 'silent'));
           }
           if (foNeedsUpdate) {
             tasks.push(fetchPublicFoNeeded(true));
@@ -544,9 +657,10 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
           return;
         }
 
+        const targetFactory = selectedFactoryRef.current ?? readInitialFactoryFromUrl();
         await Promise.all([
           fetchFactoryMasterPlan(
-            selectedFactoryRef.current,
+            targetFactory,
             bypassWakeupGuard ? 'silent' : 'refresh'
           ),
           fetchPublicFoNeeded(true),
@@ -555,8 +669,13 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
         if (controller.signal.aborted && !timedOut) return;
         if (!mountedRef.current) return;
         if (isColdStartOrNetworkFailure(err)) {
-          if (recordsCountRef.current === 0) {
-            setWakeupActive(true);
+          if (!hasOfflineCacheRef.current && recordsCountRef.current === 0) {
+            if (isBrowserOffline()) {
+              setOfflineFirstUseEmpty(true);
+              setWakeupActive(false);
+            } else {
+              setWakeupActive(true);
+            }
           } else {
             scheduleReconnectProbe();
           }
@@ -570,12 +689,67 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
     [fetchFactoryMasterPlan, fetchPublicFoNeeded, scheduleReconnectProbe, stopReconnectBackoff]
   );
 
-  // Initial load + 15s smart background sync + online/offline & visibility listeners (ZERO full-page reloads)
+  // Offline-First Startup: Hydrate IndexedDB immediately, then silently refresh if online
   useEffect(() => {
     mountedRef.current = true;
     const initialFromUrl = readInitialFactoryFromUrl();
 
     void (async () => {
+      const [cachedMaster, cachedFo] = await Promise.all([
+        getLatestPublicMasterPlanSnapshot(initialFromUrl),
+        getPublicFoNeededSnapshot(),
+      ]);
+
+      if (!mountedRef.current) return;
+
+      if (cachedFo) {
+        setFoNeededData(cachedFo.data);
+        lastFoVersionRef.current = cachedFo.updatedAtIso || null;
+        setFoCachedAtLabel(formatOfflineTimestamp(cachedFo.cachedAtMs || cachedFo.cachedAtIso));
+      }
+
+      if (cachedMaster.snapshot) {
+        applyCachedMasterPlanSnapshot(cachedMaster.snapshot, cachedMaster.cachedFactories);
+
+        if (
+          initialFromUrl &&
+          isValidFactoryName(initialFromUrl) &&
+          cachedMaster.snapshot.selectedFactory !== initialFromUrl &&
+          isBrowserOffline()
+        ) {
+          setOfflineSwitchNotice(
+            `${initialFromUrl} has not been opened online on this device yet. Showing saved ${cachedMaster.snapshot.selectedFactory} schedule.`
+          );
+        }
+
+        if (isBrowserOffline()) {
+          setConnectionStatus('offline');
+          return;
+        }
+
+        // Hydrated from IndexedDB immediately; silently refresh latest online version
+        const targetToSync =
+          initialFromUrl && isValidFactoryName(initialFromUrl)
+            ? initialFromUrl
+            : cachedMaster.snapshot.selectedFactory;
+        const ok = await fetchFactoryMasterPlan(targetToSync, 'silent');
+        await fetchPublicFoNeeded(true);
+        if (!ok && mountedRef.current && !isBrowserOffline()) {
+          scheduleReconnectProbe();
+        }
+        return;
+      }
+
+      // First-time visit with empty IndexedDB cache
+      if (isBrowserOffline()) {
+        setLoading(false);
+        setWakeupActive(false);
+        setOfflineFirstUseEmpty(true);
+        setConnectionStatus('offline');
+        setInitialDataSettled(true);
+        return;
+      }
+
       const ok = await fetchFactoryMasterPlan(initialFromUrl, 'initial');
       await fetchPublicFoNeeded(false);
       if (!ok && recordsCountRef.current > 0 && mountedRef.current) {
@@ -584,27 +758,48 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
     })();
 
     const intervalId = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && !wakeupActiveRef.current) {
+      if (
+        document.visibilityState === 'visible' &&
+        !wakeupActiveRef.current &&
+        !isBrowserOffline()
+      ) {
         void runSmartBackgroundSync(false);
       }
     }, BACKGROUND_SYNC_INTERVAL_MS);
 
     const handleVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible' && !wakeupActiveRef.current) {
+      if (
+        document.visibilityState === 'visible' &&
+        !wakeupActiveRef.current &&
+        !isBrowserOffline()
+      ) {
         void runSmartBackgroundSync(false);
       }
     };
 
     const handleOnline = () => {
       stopReconnectBackoff();
-      if (!wakeupActiveRef.current) {
-        void runSmartBackgroundSync(true);
-      }
+      setOfflineSwitchNotice(null);
+      setConnectionStatus('syncing');
+      void (async () => {
+        const healthy = await probeServerHealth();
+        if (!mountedRef.current) return;
+        if (healthy) {
+          void runSmartBackgroundSync(true, true);
+        } else {
+          scheduleReconnectProbe();
+        }
+      })();
     };
 
     const handleOffline = () => {
       stopReconnectBackoff();
       setConnectionStatus('offline');
+      if (!hasOfflineCacheRef.current && recordsCountRef.current === 0) {
+        setWakeupActive(false);
+        setLoading(false);
+        setOfflineFirstUseEmpty(true);
+      }
     };
 
     window.addEventListener('focus', handleVisibilityOrFocus);
@@ -628,6 +823,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
       }
     };
   }, [
+    applyCachedMasterPlanSnapshot,
     fetchFactoryMasterPlan,
     fetchPublicFoNeeded,
     runSmartBackgroundSync,
@@ -635,21 +831,70 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
     stopReconnectBackoff,
   ]);
 
+  const switchToFactory = useCallback(
+    async (factory: FactoryName, overrideLine = 'ALL') => {
+      if (factory === selectedFactoryRef.current && !error && !wakeupActiveRef.current) {
+        if (overrideLine !== 'ALL') {
+          setSelectedLine(overrideLine);
+        }
+        return;
+      }
+
+      if (isBrowserOffline()) {
+        const cached = await getPublicMasterPlanSnapshot(factory);
+        if (!mountedRef.current) return;
+        if (cached) {
+          setOfflineSwitchNotice(null);
+          setSelectedLine(overrideLine);
+          applyCachedMasterPlanSnapshot(cached);
+          setConnectionStatus('offline');
+        } else {
+          // Never wipe existing valid cached data or falsely claim an uncached factory is offline-ready
+          setOfflineSwitchNotice(
+            `${factory} has not been opened online on this device yet and requires internet access. Continuing to display ${selectedFactoryRef.current || 'your saved schedule'}.`
+          );
+        }
+        return;
+      }
+
+      setOfflineSwitchNotice(null);
+      setSelectedFactory(factory);
+      selectedFactoryRef.current = factory;
+      setSelectedLine(overrideLine);
+      syncFactoryQueryParam(factory);
+
+      // Instant optimistic switch from local cache when previously visited, followed by live refresh
+      const cached = await getPublicMasterPlanSnapshot(factory);
+      if (cached && mountedRef.current) {
+        applyCachedMasterPlanSnapshot(cached);
+      }
+      void fetchFactoryMasterPlan(factory, 'switch');
+    },
+    [applyCachedMasterPlanSnapshot, error, fetchFactoryMasterPlan]
+  );
+
   const handleSelectFactory = (factory: FactoryName) => {
-    if (factory === selectedFactory && !error && !wakeupActive) return;
-    setSelectedFactory(factory);
-    selectedFactoryRef.current = factory;
-    setSelectedLine('ALL');
-    syncFactoryQueryParam(factory);
-    void fetchFactoryMasterPlan(factory, 'switch');
+    void switchToFactory(factory);
   };
 
   const handleTabChange = (nextTab: PublicMasterPlanTab) => {
     setActiveTab(nextTab);
-    if (nextTab === 'fo_needed' && !wakeupActive && !foNeededData) {
+    if (nextTab === 'fo_needed' && !wakeupActive && !foNeededData && !isBrowserOffline()) {
       void fetchPublicFoNeeded(false);
     }
   };
+
+  const handleManualSyncOrRetry = useCallback(() => {
+    if (isBrowserOffline()) {
+      setConnectionStatus('offline');
+      return;
+    }
+    setOfflineFirstUseEmpty(false);
+    setError(null);
+    setFoNeededError(null);
+    stopReconnectBackoff();
+    void runSmartBackgroundSync(true, true);
+  }, [runSmartBackgroundSync, stopReconnectBackoff]);
 
   const handleWakeupRecovered = useCallback(() => {
     // Keep the wake-up animation visible until live data finishes loading (setWakeupActive(false) runs on fetch success)
@@ -715,7 +960,12 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
     (action: ShehreenAction) => {
       if (action.navigateTab === 'master_plan' || action.navigateTab === 'fo_needed') {
         setActiveTab(action.navigateTab);
-        if (action.navigateTab === 'fo_needed' && !wakeupActive && !foNeededData) {
+        if (
+          action.navigateTab === 'fo_needed' &&
+          !wakeupActive &&
+          !foNeededData &&
+          !isBrowserOffline()
+        ) {
           void fetchPublicFoNeeded(false);
         }
       } else if (action.filterFactory || action.filterLine || action.searchQuery) {
@@ -727,12 +977,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
         action.filterFactory !== 'ALL' &&
         action.filterFactory !== selectedFactoryRef.current
       ) {
-        const targetFactory = action.filterFactory;
-        setSelectedFactory(targetFactory);
-        selectedFactoryRef.current = targetFactory;
-        setSelectedLine(action.filterLine || 'ALL');
-        syncFactoryQueryParam(targetFactory);
-        void fetchFactoryMasterPlan(targetFactory, 'switch');
+        void switchToFactory(action.filterFactory, action.filterLine || 'ALL');
       } else if (action.filterLine) {
         setSelectedLine(action.filterLine);
       }
@@ -741,8 +986,18 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
         setSearchQuery(action.searchQuery.trim());
       }
     },
-    [fetchFactoryMasterPlan, fetchPublicFoNeeded, foNeededData, wakeupActive]
+    [fetchPublicFoNeeded, foNeededData, switchToFactory, wakeupActive]
   );
+
+  const isOfflineMode = connectionStatus === 'offline';
+  const footerSyncText =
+    connectionStatus === 'offline'
+      ? `Offline Mode · Saved Snapshot${lastSyncedAt ? ` (Last Updated: ${lastSyncedAt})` : ''}`
+      : connectionStatus === 'reconnecting'
+        ? `Reconnecting to Server${lastSyncedAt ? ` · Last Updated: ${lastSyncedAt}` : ''}`
+        : connectionStatus === 'syncing'
+          ? 'Syncing Updates...'
+          : `Smart Live Sync (15s)${lastSyncedAt ? ` · Last Updated: ${lastSyncedAt}` : ''}`;
 
   return (
     <div className="app-shell-height flex flex-col robotics-workspace-bg text-slate-900">
@@ -779,6 +1034,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
                 Read-Only Factory Dashboard
                 {selectedFactory ? ` · ${selectedFactory}` : ''}
                 {meta?.asOfDateRaw ? ` · As Of ${meta.asOfDateRaw}` : ''}
+                {lastSyncedAt ? ` · Last Updated: ${lastSyncedAt}` : ''}
               </p>
             </div>
           </div>
@@ -788,15 +1044,20 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
               status={connectionStatus}
               lastSyncedAt={lastSyncedAt}
               retryInSeconds={retryInSeconds}
+              offlineHasCache={hasOfflineCache}
             />
 
             <MasterPlanInstallButton />
 
             <button
               type="button"
-              onClick={() => void runSmartBackgroundSync(true)}
-              disabled={refreshing || switchingFactory}
-              title="Sync live Master Plan data now"
+              onClick={handleManualSyncOrRetry}
+              disabled={refreshing || switchingFactory || isOfflineMode}
+              title={
+                isOfflineMode
+                  ? 'Offline — automatic sync will resume when internet returns'
+                  : 'Sync live Master Plan data now'
+              }
               className="h-9 px-3.5 rounded-lg bg-gradient-to-r from-[#0a1633] via-cyan-800 to-teal-700 hover:from-[#0f224d] hover:to-teal-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-[0_6px_16px_-6px_rgba(13,148,136,0.45)] transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <RefreshCw
@@ -833,7 +1094,80 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
 
       {/* Main Content Area */}
       <main className="flex-1 ct-safe-x py-5 sm:py-6 space-y-6 max-w-[1600px] w-full mx-auto robotics-enter">
-        {wakeupActive ? (
+        {/* Accurate Offline / Reconnecting / Timestamp Status Strip (shown clearly across mobile & desktop) */}
+        {(isOfflineMode || connectionStatus === 'reconnecting' || offlineSwitchNotice) &&
+          hasOfflineCache &&
+          !wakeupActive &&
+          !offlineFirstUseEmpty && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                isOfflineMode
+                  ? 'border-amber-200/90 bg-amber-50/90 text-amber-950'
+                  : 'border-cyan-200/90 bg-cyan-50/85 text-cyan-950'
+              }`}
+            >
+              <div className="flex items-start sm:items-center gap-2 min-w-0">
+                {isOfflineMode ? (
+                  <WifiOff className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-cyan-700 shrink-0 mt-0.5 sm:mt-0" />
+                )}
+                <div className="min-w-0 space-y-0.5">
+                  <p className="font-medium leading-snug">
+                    {isOfflineMode
+                      ? 'Offline Mode — Showing the last saved local Master Plan snapshot. Changes made on the server after saving may not appear until internet connectivity returns.'
+                      : 'Connection temporarily interrupted — Showing your saved local Master Plan snapshot while reconnecting automatically.'}
+                  </p>
+                  {offlineSwitchNotice && (
+                    <p className="text-[11px] font-semibold text-amber-900">
+                      {offlineSwitchNotice}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {lastSyncedAt && (
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-white/80 border border-slate-200/80 text-slate-800 whitespace-nowrap shrink-0">
+                  <Clock className="w-3 h-3 text-slate-500 shrink-0" />
+                  <span>Last Updated: {lastSyncedAt}</span>
+                </span>
+              )}
+            </div>
+          )}
+
+        {offlineFirstUseEmpty && !hasOfflineCache ? (
+          <section
+            aria-live="polite"
+            className="ct-surface rounded-2xl border border-amber-200/90 p-6 sm:p-8 max-w-2xl mx-auto text-center space-y-4"
+          >
+            <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center mx-auto">
+              <WifiOff className="w-6 h-6" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="font-display text-lg font-bold text-slate-950">
+                No Offline Master Plan Saved Yet
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed max-w-lg mx-auto">
+                This device is currently offline and has not downloaded a Master Plan snapshot yet. Connect to the internet once to open the Master Plan—after that first sync, it will stay saved locally for offline viewing.
+              </p>
+            </div>
+            <div className="pt-1 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={handleManualSyncOrRetry}
+                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#0a1633] via-cyan-800 to-teal-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 shadow-sm cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>Retry Connection</span>
+              </button>
+              <span className="text-[11px] text-slate-500">
+                Waiting for internet to synchronize automatically.
+              </span>
+            </div>
+          </section>
+        ) : wakeupActive ? (
           <BackendWakeupPanel
             onReconnected={handleWakeupRecovered}
             onManualRetry={() => void runSmartBackgroundSync(true, true)}
@@ -846,8 +1180,10 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
             error={foNeededError}
             selectedFactory={selectedFactory}
             onRetry={() => void fetchPublicFoNeeded(false)}
+            isOffline={isOfflineMode}
+            cachedAtLabel={foCachedAtLabel ?? lastSyncedAt}
           />
-        ) : error ? (
+        ) : error && !hasOfflineCache ? (
           <div className="ct-surface border-red-200 rounded-2xl p-6 space-y-3">
             <div className="text-sm font-semibold text-red-800">
               Unable to load live Master Plan
@@ -861,7 +1197,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
               Retry
             </button>
           </div>
-        ) : loading ? (
+        ) : loading && !hasOfflineCache ? (
           <div className="space-y-6">
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
               <div className="h-[108px] ct-surface rounded-2xl animate-pulse" />
@@ -891,6 +1227,8 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
               selectedFactory={selectedFactory}
               isSwitching={switchingFactory}
               onSelectFactory={handleSelectFactory}
+              isOffline={isOfflineMode}
+              cachedFactories={cachedFactories}
             />
 
             {/* 2. Selected Factory Summary + Filter Bar + Planning Details */}
@@ -949,7 +1287,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
             <span className="font-mono tabular-nums text-slate-700">
               {formatDisplayDate(referenceDateIso)}
             </span>{' '}
-            · Smart Live Sync (15s)
+            · {footerSyncText}
           </span>
         }
       />

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Multi-architecture safe Linux (Debian glibc) container for SnapDeploy (Port 3000)
+# Multi-architecture safe Linux (Debian glibc) container for Express server (Port 3000)
 FROM node:22-bookworm-slim
 
 WORKDIR /app

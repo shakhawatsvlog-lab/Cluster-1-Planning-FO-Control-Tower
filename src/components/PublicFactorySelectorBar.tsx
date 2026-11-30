@@ -6,6 +6,8 @@ interface PublicFactorySelectorBarProps {
   selectedFactory: FactoryName | null;
   isSwitching: boolean;
   onSelectFactory: (factory: FactoryName) => void;
+  isOffline?: boolean;
+  cachedFactories?: FactoryName[];
 }
 
 export function PublicFactorySelectorBar({
@@ -13,7 +15,11 @@ export function PublicFactorySelectorBar({
   selectedFactory,
   isSwitching,
   onSelectFactory,
+  isOffline = false,
+  cachedFactories = [],
 }: PublicFactorySelectorBarProps) {
+  const cachedSet = new Set(cachedFactories);
+
   return (
     <section aria-label="Select Factory Master Plan" className="space-y-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -22,7 +28,9 @@ export function PublicFactorySelectorBar({
             Select Factory Unit
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Choose a facility below to inspect its dedicated live production schedule.
+            {isOffline
+              ? 'Showing factories saved locally on this device. Factories not previously opened require internet access.'
+              : 'Choose a facility below to inspect its dedicated live production schedule.'}
           </p>
         </div>
         {selectedFactory && (
@@ -35,6 +43,7 @@ export function PublicFactorySelectorBar({
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
         {factories.map((factory, idx) => {
           const isSelected = selectedFactory === factory;
+          const isCachedOffline = cachedSet.has(factory);
           const unitIndex = String(idx + 1).padStart(2, '0');
 
           return (
@@ -83,7 +92,11 @@ export function PublicFactorySelectorBar({
 
                 <span
                   className={`inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap shrink-0 ${
-                    isSelected ? 'text-cyan-200' : 'text-slate-400 group-hover:text-cyan-700'
+                    isSelected
+                      ? 'text-cyan-200'
+                      : isOffline && !isCachedOffline
+                        ? 'text-amber-700'
+                        : 'text-slate-400 group-hover:text-cyan-700'
                   }`}
                 >
                   {isSelected ? (
@@ -91,6 +104,10 @@ export function PublicFactorySelectorBar({
                       <CheckCircle2 className="w-3.5 h-3.5 text-teal-300 shrink-0" />
                       <span>Selected</span>
                     </>
+                  ) : isOffline ? (
+                    <span className="font-mono tabular-nums">
+                      {isCachedOffline ? 'Saved' : 'Not cached'}
+                    </span>
                   ) : (
                     <span className="font-mono tabular-nums">Unit {unitIndex}</span>
                   )}
@@ -110,7 +127,17 @@ export function PublicFactorySelectorBar({
                     isSelected ? 'text-cyan-100/80' : 'text-slate-500'
                   }`}
                 >
-                  <span>{isSelected ? 'Active Master Plan' : 'View Factory Plan'}</span>
+                  <span>
+                    {isSelected
+                      ? isOffline
+                        ? 'Saved Offline Snapshot'
+                        : 'Active Master Plan'
+                      : isOffline
+                        ? isCachedOffline
+                          ? 'View Saved Plan'
+                          : 'Requires Internet'
+                        : 'View Factory Plan'}
+                  </span>
                 </div>
               </div>
             </button>
