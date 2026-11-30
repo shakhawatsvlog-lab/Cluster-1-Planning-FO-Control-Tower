@@ -6,7 +6,11 @@ import {
   type CuttingSheetSyncDeps,
 } from '../server/cuttingSheetCore.ts';
 import type { WorkerEnv } from './cfTypes.ts';
-import { applySyncedCuttingDataD1, getWorkspaceStateD1 } from './d1Store.ts';
+import {
+  applySyncedCuttingDataD1,
+  findActiveSyncJobD1,
+  getWorkspaceStateD1,
+} from './d1Store.ts';
 import { MAX_UPLOAD_BYTES, assertSafeExternalUrlWorker } from './workerSecurity.ts';
 
 function buildWorkerSyncDeps(env: WorkerEnv): CuttingSheetSyncDeps {
@@ -39,6 +43,9 @@ export async function importCuttingFileBufferWorker(
 }
 
 export async function runScheduledCuttingSheetCheckWorker(env: WorkerEnv): Promise<void> {
+  const activeJob = await findActiveSyncJobD1(env, Date.now());
+  if (activeJob) return;
+
   const state = await getWorkspaceStateD1(env);
   const cfg = state.cuttingSheetSync;
   if (!cfg.enabled) return;

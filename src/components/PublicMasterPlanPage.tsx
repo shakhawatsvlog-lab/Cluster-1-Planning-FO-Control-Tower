@@ -51,7 +51,7 @@ import {
 } from '../lib/masterPlanOfflineStore.ts';
 import { buildRouteHref } from '../lib/routes.ts';
 import {
-  BACKGROUND_SYNC_INTERVAL_MS,
+  PUBLIC_VERSION_CHECK_INTERVAL_MS,
   HttpStatusError,
   SYNC_FOCUS_COOLDOWN_MS,
   SYNC_REQUEST_TIMEOUT_MS,
@@ -765,7 +765,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
       ) {
         void runSmartBackgroundSync(false);
       }
-    }, BACKGROUND_SYNC_INTERVAL_MS);
+    }, PUBLIC_VERSION_CHECK_INTERVAL_MS);
 
     const handleVisibilityOrFocus = () => {
       if (
@@ -997,7 +997,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
         ? `Reconnecting to Server${lastSyncedAt ? ` · Last Updated: ${lastSyncedAt}` : ''}`
         : connectionStatus === 'syncing'
           ? 'Syncing Updates...'
-          : `Smart Live Sync (15s)${lastSyncedAt ? ` · Last Updated: ${lastSyncedAt}` : ''}`;
+          : `Smart Sync Check (5m)${lastSyncedAt ? ` · Last Updated: ${lastSyncedAt}` : ''}`;
 
   return (
     <div className="app-shell-height flex flex-col robotics-workspace-bg text-slate-900">

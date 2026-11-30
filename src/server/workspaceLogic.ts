@@ -331,6 +331,9 @@ export function hydrateWorkspaceData(
               : [],
           }
         : { ...DEFAULT_PRODUCTION_SYNC_SUMMARY },
+      sourceHashes: {
+        ...(parsed.cuttingSheetSync?.sourceHashes ?? {}),
+      },
       logs: Array.isArray(parsed.cuttingSheetSync?.logs)
         ? parsed.cuttingSheetSync!.logs
         : [],
@@ -1068,6 +1071,10 @@ export function applySyncedCuttingToState(
   const nextSync: CuttingSheetSyncConfig = {
     ...current.cuttingSheetSync,
     ...params.syncPatch,
+    sourceHashes: {
+      ...(current.cuttingSheetSync.sourceHashes ?? {}),
+      ...(params.syncPatch.sourceHashes ?? {}),
+    },
     factoryStatuses: {
       ...(current.cuttingSheetSync.factoryStatuses ?? {}),
       ...(params.syncPatch.factoryStatuses ?? {}),
@@ -1178,6 +1185,7 @@ export function removeCuttingSheetLinkFromConfig(
     packingFactoryUrls: nextPackingFactoryUrls,
     factoryStatuses: nextFactoryStatuses,
     lastContentHash: '',
+    sourceHashes: {},
   };
 
   const stillHasLinks = hasConfiguredSheetLinks(nextSync);

@@ -110,6 +110,48 @@ export async function ensureD1Schema(db: D1Database): Promise<void> {
           reset_at INTEGER NOT NULL
         )`
       ),
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS sync_jobs (
+          id TEXT PRIMARY KEY,
+          status TEXT NOT NULL,
+          trigger_type TEXT NOT NULL,
+          force INTEGER NOT NULL DEFAULT 0,
+          phase TEXT NOT NULL DEFAULT 'fetch',
+          total_sources INTEGER NOT NULL DEFAULT 0,
+          processed_sources INTEGER NOT NULL DEFAULT 0,
+          current_source_index INTEGER NOT NULL DEFAULT 0,
+          current_chunk_index INTEGER NOT NULL DEFAULT 0,
+          completed_steps INTEGER NOT NULL DEFAULT 0,
+          estimated_total_steps INTEGER NOT NULL DEFAULT 1,
+          lock_until INTEGER NOT NULL DEFAULT 0,
+          step_lock_until INTEGER NOT NULL DEFAULT 0,
+          error_message TEXT,
+          context_json TEXT NOT NULL,
+          state_json TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT
+        )`
+      ),
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_sync_jobs_status_updated
+         ON sync_jobs (status, updated_at DESC)`
+      ),
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS sync_job_staging (
+          job_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          source_index INTEGER NOT NULL DEFAULT 0,
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (job_id, seq)
+        )`
+      ),
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_sync_job_staging_job_kind
+         ON sync_job_staging (job_id, kind, seq)`
+      ),
     ]);
     initializedDbs.add(db);
   } catch (err) {
@@ -655,4 +697,327 @@ export async function incrementPendingOtpAttemptD1(env: WorkerEnv): Promise<void
 export async function clearPendingOtpD1(env: WorkerEnv): Promise<void> {
   await ensureD1Schema(env.DB);
   await env.DB.prepare(`DELETE FROM admin_otp WHERE id = 1`).run();
+}
+
+// =========================================================================
+// BOUNDED BATCH SYNC JOB & STAGING PERSISTENCE IN D1
+// =========================================================================
+export interface SyncJobDbRow {
+  id: string;
+  status: 'running' | 'committing' | 'completed' | 'failed' | 'cancelled';
+  trigger_type: 'Auto' | 'Manual';
+  force: number;
+  phase: 'fetch' | 'parse' | 'commit';
+  total_sources: number;
+  processed_sources: number;
+  current_source_index: number;
+  current_chunk_index: number;
+  completed_steps: number;
+  estimated_total_steps: number;
+  lock_until: number;
+  step_lock_until: number;
+  error_message: string | null;
+  context_json: string;
+  state_json: string;
+  started_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface SyncJobStagingDbRow {
+  job_id: string;
+  seq: number;
+  kind: string;
+  source_index: number;
+  payload_json: string;
+  created_at: string;
+}
+
+export async function findActiveSyncJobD1(
+  env: WorkerEnv,
+  nowMs: number
+): Promise<SyncJobDbRow | null> {
+  await ensureD1Schema(env.DB);
+  return env.DB.prepare(
+    `SELECT * FROM sync_jobs
+     WHERE status IN ('running', 'committing') AND lock_until > ?
+     ORDER BY updated_at DESC
+     LIMIT 1`
+  )
+    .bind(nowMs)
+    .first<SyncJobDbRow>();
+}
+
+export async function getSyncJobRowD1(
+  env: WorkerEnv,
+  jobId: string
+): Promise<SyncJobDbRow | null> {
+  await ensureD1Schema(env.DB);
+  return env.DB.prepare(`SELECT * FROM sync_jobs WHERE id = ?`)
+    .bind(jobId)
+    .first<SyncJobDbRow>();
+}
+
+export async function getLatestSyncJobRowD1(env: WorkerEnv): Promise<SyncJobDbRow | null> {
+  await ensureD1Schema(env.DB);
+  return env.DB.prepare(
+    `SELECT * FROM sync_jobs ORDER BY started_at DESC LIMIT 1`
+  ).first<SyncJobDbRow>();
+}
+
+export async function createSyncJobRowD1(env: WorkerEnv, row: SyncJobDbRow): Promise<void> {
+  await ensureD1Schema(env.DB);
+  await env.DB.prepare(
+    `INSERT INTO sync_jobs (
+      id, status, trigger_type, force, phase,
+      total_sources, processed_sources, current_source_index, current_chunk_index,
+      completed_steps, estimated_total_steps, lock_until, step_lock_until,
+      error_message, context_json, state_json, started_at, updated_at, completed_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      row.id,
+      row.status,
+      row.trigger_type,
+      row.force,
+      row.phase,
+      row.total_sources,
+      row.processed_sources,
+      row.current_source_index,
+      row.current_chunk_index,
+      row.completed_steps,
+      row.estimated_total_steps,
+      row.lock_until,
+      row.step_lock_until,
+      row.error_message,
+      row.context_json,
+      row.state_json,
+      row.started_at,
+      row.updated_at,
+      row.completed_at
+    )
+    .run();
+}
+
+export async function acquireSyncJobStepLeaseD1(
+  env: WorkerEnv,
+  jobId: string,
+  nowMs: number,
+  leaseMs: number
+): Promise<boolean> {
+  await ensureD1Schema(env.DB);
+  const nextStepLock = nowMs + leaseMs;
+  const nextJobLock = nowMs + Math.max(leaseMs, 60_000);
+  const res = await env.DB.prepare(
+    `UPDATE sync_jobs
+     SET step_lock_until = ?, lock_until = ?, updated_at = ?
+     WHERE id = ? AND status = 'running' AND step_lock_until <= ?`
+  )
+    .bind(nextStepLock, nextJobLock, new Date(nowMs).toISOString(), jobId, nowMs)
+    .run();
+  return Number(res.meta?.changes ?? 0) > 0;
+}
+
+export async function reopenFailedSyncJobD1(
+  env: WorkerEnv,
+  jobId: string,
+  nowMs: number
+): Promise<boolean> {
+  await ensureD1Schema(env.DB);
+  const res = await env.DB.prepare(
+    `UPDATE sync_jobs
+     SET status = 'running',
+         error_message = NULL,
+         lock_until = ?,
+         step_lock_until = 0,
+         updated_at = ?
+     WHERE id = ? AND status = 'failed'`
+  )
+    .bind(nowMs + 60_000, new Date(nowMs).toISOString(), jobId)
+    .run();
+  return Number(res.meta?.changes ?? 0) > 0;
+}
+
+export async function updateSyncJobProgressD1(
+  env: WorkerEnv,
+  jobId: string,
+  patch: {
+    status?: SyncJobDbRow['status'];
+    phase?: SyncJobDbRow['phase'];
+    processed_sources?: number;
+    current_source_index?: number;
+    current_chunk_index?: number;
+    completed_steps?: number;
+    estimated_total_steps?: number;
+    lock_until?: number;
+    step_lock_until?: number;
+    error_message?: string | null;
+    state_json?: string;
+    updated_at: string;
+    completed_at?: string | null;
+  }
+): Promise<void> {
+  await ensureD1Schema(env.DB);
+  const sets: string[] = ['updated_at = ?'];
+  const binds: unknown[] = [patch.updated_at];
+
+  if (patch.status !== undefined) {
+    sets.push('status = ?');
+    binds.push(patch.status);
+  }
+  if (patch.phase !== undefined) {
+    sets.push('phase = ?');
+    binds.push(patch.phase);
+  }
+  if (patch.processed_sources !== undefined) {
+    sets.push('processed_sources = ?');
+    binds.push(patch.processed_sources);
+  }
+  if (patch.current_source_index !== undefined) {
+    sets.push('current_source_index = ?');
+    binds.push(patch.current_source_index);
+  }
+  if (patch.current_chunk_index !== undefined) {
+    sets.push('current_chunk_index = ?');
+    binds.push(patch.current_chunk_index);
+  }
+  if (patch.completed_steps !== undefined) {
+    sets.push('completed_steps = ?');
+    binds.push(patch.completed_steps);
+  }
+  if (patch.estimated_total_steps !== undefined) {
+    sets.push('estimated_total_steps = ?');
+    binds.push(patch.estimated_total_steps);
+  }
+  if (patch.lock_until !== undefined) {
+    sets.push('lock_until = ?');
+    binds.push(patch.lock_until);
+  }
+  if (patch.step_lock_until !== undefined) {
+    sets.push('step_lock_until = ?');
+    binds.push(patch.step_lock_until);
+  }
+  if (patch.error_message !== undefined) {
+    sets.push('error_message = ?');
+    binds.push(patch.error_message);
+  }
+  if (patch.state_json !== undefined) {
+    sets.push('state_json = ?');
+    binds.push(patch.state_json);
+  }
+  if (patch.completed_at !== undefined) {
+    sets.push('completed_at = ?');
+    binds.push(patch.completed_at);
+  }
+
+  binds.push(jobId);
+  await env.DB.prepare(`UPDATE sync_jobs SET ${sets.join(', ')} WHERE id = ?`)
+    .bind(...binds)
+    .run();
+}
+
+export async function upsertSyncJobStagingRowsD1(
+  env: WorkerEnv,
+  rows: SyncJobStagingDbRow[]
+): Promise<void> {
+  if (rows.length === 0) return;
+  await ensureD1Schema(env.DB);
+  const BATCH_SIZE = 15;
+  for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+    const slice = rows.slice(i, i + BATCH_SIZE);
+    await env.DB.batch(
+      slice.map((r) =>
+        env.DB.prepare(
+          `INSERT OR REPLACE INTO sync_job_staging (
+            job_id, seq, kind, source_index, payload_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?)`
+        ).bind(r.job_id, r.seq, r.kind, r.source_index, r.payload_json, r.created_at)
+      )
+    );
+  }
+}
+
+export async function getSyncJobStagingRowBySeqD1(
+  env: WorkerEnv,
+  jobId: string,
+  seq: number
+): Promise<SyncJobStagingDbRow | null> {
+  await ensureD1Schema(env.DB);
+  return env.DB.prepare(
+    `SELECT * FROM sync_job_staging WHERE job_id = ? AND seq = ?`
+  )
+    .bind(jobId, seq)
+    .first<SyncJobStagingDbRow>();
+}
+
+export async function getSyncJobStagingRowsByKindAndSourceD1(
+  env: WorkerEnv,
+  jobId: string,
+  kind: string,
+  sourceIndex: number
+): Promise<SyncJobStagingDbRow[]> {
+  await ensureD1Schema(env.DB);
+  const res = await env.DB.prepare(
+    `SELECT * FROM sync_job_staging
+     WHERE job_id = ? AND kind = ? AND source_index = ?
+     ORDER BY seq ASC`
+  )
+    .bind(jobId, kind, sourceIndex)
+    .all<SyncJobStagingDbRow>();
+  return res.results ?? [];
+}
+
+export async function getSyncJobStagingRowsByKindD1(
+  env: WorkerEnv,
+  jobId: string,
+  kind: string
+): Promise<SyncJobStagingDbRow[]> {
+  await ensureD1Schema(env.DB);
+  const res = await env.DB.prepare(
+    `SELECT * FROM sync_job_staging
+     WHERE job_id = ? AND kind = ?
+     ORDER BY seq ASC`
+  )
+    .bind(jobId, kind)
+    .all<SyncJobStagingDbRow>();
+  return res.results ?? [];
+}
+
+export async function deleteSyncJobStagingForSourceD1(
+  env: WorkerEnv,
+  jobId: string,
+  kind: string,
+  sourceIndex: number
+): Promise<void> {
+  await ensureD1Schema(env.DB);
+  await env.DB.prepare(
+    `DELETE FROM sync_job_staging WHERE job_id = ? AND kind = ? AND source_index = ?`
+  )
+    .bind(jobId, kind, sourceIndex)
+    .run();
+}
+
+export async function cleanupSyncJobStagingD1(env: WorkerEnv, jobId: string): Promise<void> {
+  await ensureD1Schema(env.DB);
+  await env.DB.prepare(`DELETE FROM sync_job_staging WHERE job_id = ?`).bind(jobId).run();
+}
+
+export async function cleanupOldSyncJobsD1(env: WorkerEnv): Promise<void> {
+  await ensureD1Schema(env.DB);
+  // Keep latest 10 sync job headers for audit, remove staging for finished/cancelled jobs
+  await env.DB.batch([
+    env.DB.prepare(
+      `DELETE FROM sync_job_staging
+       WHERE job_id IN (
+         SELECT id FROM sync_jobs WHERE status IN ('completed', 'cancelled')
+       )`
+    ),
+    env.DB.prepare(
+      `DELETE FROM sync_jobs
+       WHERE status IN ('completed', 'cancelled')
+         AND id NOT IN (
+           SELECT id FROM sync_jobs ORDER BY started_at DESC LIMIT 10
+         )`
+    ),
+  ]);
 }

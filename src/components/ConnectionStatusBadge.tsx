@@ -52,7 +52,7 @@ export function ConnectionStatusBadge({
               dotClass: 'bg-emerald-500',
               title: lastSyncedAt
                 ? `Online · Last Updated: ${lastSyncedAt}`
-                : 'Server connection active (15s smart background sync)',
+                : 'Server connection active (5m lightweight version check)',
             };
 
   return (

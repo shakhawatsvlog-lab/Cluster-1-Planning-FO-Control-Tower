@@ -12,12 +12,14 @@ import {
   Link2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   ShieldAlert,
   ShieldCheck,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { copyTextWithFallback } from './AppLinkModal.tsx';
 import {
@@ -44,6 +46,7 @@ import type {
   CuttingSheetSyncMode,
   FactorySheetUrlMap,
   NormalizedProductionRow,
+  SyncJobProgressSnapshot,
 } from '../shared/cuttingSheetTypes.ts';
 
 interface DailyCuttingEntryViewProps {
@@ -76,7 +79,10 @@ interface DailyCuttingEntryViewProps {
   onSyncCuttingSheetNow: (options?: {
     trigger?: 'Auto' | 'Manual';
     force?: boolean;
+    resumeJobId?: string;
   }) => Promise<{ ok: boolean; message: string; updated?: boolean }>;
+  batchSyncProgress?: SyncJobProgressSnapshot | null;
+  onCancelBatchSync?: (jobId: string) => Promise<void>;
   onUploadCuttingFile: (
     file: File,
     factoryOverride?: FactoryName
@@ -112,6 +118,8 @@ export function DailyCuttingEntryView({
   onSaveCuttingSheetConfig,
   onRemoveCuttingSheetLink,
   onSyncCuttingSheetNow,
+  batchSyncProgress = null,
+  onCancelBatchSync,
   onUploadCuttingFile,
   onAddCuttingEntry,
   onDeleteCuttingEntry,
@@ -630,6 +638,19 @@ export function DailyCuttingEntryView({
     }
 
     const res = await onSyncCuttingSheetNow({ trigger: 'Manual', force: true });
+    setSyncingNow(false);
+    setSyncNotice({ ok: res.ok, text: res.message });
+  };
+
+  const handleResumeFailedSync = async () => {
+    if (!batchSyncProgress?.jobId) return;
+    setSyncingNow(true);
+    setSyncNotice(null);
+    const res = await onSyncCuttingSheetNow({
+      trigger: 'Manual',
+      force: true,
+      resumeJobId: batchSyncProgress.jobId,
+    });
     setSyncingNow(false);
     setSyncNotice({ ok: res.ok, text: res.message });
   };
@@ -1571,12 +1592,63 @@ export function DailyCuttingEntryView({
               <button
                 type="button"
                 onClick={handleTriggerSyncNow}
-                disabled={syncingNow || savingConfig}
+                disabled={
+                  syncingNow ||
+                  savingConfig ||
+                  batchSyncProgress?.status === 'running' ||
+                  batchSyncProgress?.status === 'committing'
+                }
                 className="h-8 px-3 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
-                <RefreshCw className={`w-3 h-3 ${syncingNow ? 'animate-spin' : ''}`} />
-                <span>{syncingNow ? 'Syncing...' : 'Sync Now'}</span>
+                <RefreshCw
+                  className={`w-3 h-3 ${
+                    syncingNow ||
+                    batchSyncProgress?.status === 'running' ||
+                    batchSyncProgress?.status === 'committing'
+                      ? 'animate-spin'
+                      : ''
+                  }`}
+                />
+                <span>
+                  {batchSyncProgress?.status === 'committing'
+                    ? 'Committing...'
+                    : batchSyncProgress?.status === 'running' || syncingNow
+                      ? 'Syncing...'
+                      : 'Sync Now'}
+                </span>
               </button>
+
+              {(batchSyncProgress?.status === 'running' ||
+                batchSyncProgress?.status === 'committing') &&
+                onCancelBatchSync && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void onCancelBatchSync(batchSyncProgress.jobId);
+                    }}
+                    className="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-rose-900/70 border border-slate-700 hover:border-rose-700/70 text-[11px] font-medium text-slate-200 inline-flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <X className="w-3 h-3" />
+                    <span>Cancel</span>
+                  </button>
+                )}
+
+              {((batchSyncProgress?.status === 'failed' && batchSyncProgress.canResume) ||
+                (batchSyncProgress?.status === 'running' && !syncingNow)) && (
+                <button
+                  type="button"
+                  onClick={handleResumeFailedSync}
+                  disabled={syncingNow || savingConfig}
+                  className="h-8 px-3 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>
+                    {batchSyncProgress.status === 'failed'
+                      ? 'Resume Failed Batch'
+                      : 'Continue Interrupted Sync'}
+                  </span>
+                </button>
+              )}
 
               {productionRows.length > 0 && (
                 <button
@@ -1599,6 +1671,59 @@ export function DailyCuttingEntryView({
               </button>
             </div>
           </div>
+
+          {batchSyncProgress &&
+            (batchSyncProgress.status === 'running' ||
+              batchSyncProgress.status === 'committing' ||
+              (batchSyncProgress.status === 'failed' && batchSyncProgress.canResume)) && (
+              <div
+                className={`rounded-lg border px-3 py-2 space-y-1.5 text-[11px] ${
+                  batchSyncProgress.status === 'failed'
+                    ? 'bg-amber-950/40 border-amber-700/70 text-amber-200'
+                    : 'bg-cyan-950/35 border-cyan-800/60 text-cyan-100'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">
+                    {batchSyncProgress.status === 'failed'
+                      ? `Batch Sync Paused at Step ${batchSyncProgress.completedSteps + 1} / ${Math.max(1, batchSyncProgress.estimatedTotalSteps)}`
+                      : batchSyncProgress.status === 'committing'
+                        ? 'Validating & Committing Synced Data to D1...'
+                        : `Batch ${Math.min(batchSyncProgress.completedSteps + 1, Math.max(1, batchSyncProgress.estimatedTotalSteps))} / ${Math.max(1, batchSyncProgress.estimatedTotalSteps)} · ${batchSyncProgress.currentSourceLabel || 'Preparing...'}`}
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-300">
+                    {batchSyncProgress.processedSources}/{batchSyncProgress.totalSources} sources ·{' '}
+                    {batchSyncProgress.stagedRowsCount.toLocaleString()} staged rows
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      batchSyncProgress.status === 'failed' ? 'bg-amber-500' : 'bg-cyan-400'
+                    }`}
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.max(
+                          6,
+                          Math.round(
+                            (batchSyncProgress.completedSteps /
+                              Math.max(1, batchSyncProgress.estimatedTotalSteps)) *
+                              100
+                          )
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+                {batchSyncProgress.status === 'failed' && batchSyncProgress.errorMessage && (
+                  <div className="text-[11px] text-amber-200">
+                    {batchSyncProgress.errorMessage} Existing valid production data was preserved. Click{' '}
+                    <strong>Resume Failed Batch</strong> to continue from this batch.
+                  </div>
+                )}
+              </div>
+            )}
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-800/70">
             <div className="bg-slate-900/75 border border-emerald-800/50 rounded-lg px-3 py-2 flex items-center justify-between gap-2">

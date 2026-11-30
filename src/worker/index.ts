@@ -81,6 +81,12 @@ import {
   runScheduledCuttingSheetCheckWorker,
 } from './workerCuttingSync.ts';
 import {
+  cancelSyncJobWorker,
+  getSyncJobStatusWorker,
+  startSyncJobWorker,
+  stepSyncJobWorker,
+} from './workerBatchSync.ts';
+import {
   getWorkerSmtpStatus,
   runScheduledReminderCheckWorker,
   sendWorkerAdminVerificationCodeEmail,
@@ -2285,6 +2291,152 @@ async function routeWorkerRequest(
         },
         500,
         { 'Cache-Control': 'no-store' }
+      );
+    }
+  }
+
+  if (method === 'GET' && path === '/api/sync-production/status') {
+    const denied = await requireAdminWorker(request, env);
+    if (denied) return denied;
+    try {
+      const jobId = (url.searchParams.get('jobId') || '').trim() || null;
+      const job = await getSyncJobStatusWorker(env, jobId);
+      return jsonResponse(request, env, { ok: true, job }, 200, { 'Cache-Control': 'no-store' });
+    } catch (error) {
+      console.error('GET /api/sync-production/status error:', error);
+      return jsonResponse(
+        request,
+        env,
+        { ok: false, error: toSafeClientErrorWorker(error, 'Failed to read sync job status.') },
+        500
+      );
+    }
+  }
+
+  if (method === 'POST' && path === '/api/sync-production/start') {
+    const limited = await enforceRateLimit(request, env, {
+      name: 'api-upload-sync',
+      windowMs: 5 * 60_000,
+      maxRequests: 25,
+      message: 'Too many file uploads or sync requests. Please wait a few minutes.',
+    });
+    if (limited) return limited;
+
+    const denied = await requireAdminWorker(request, env);
+    if (denied) return denied;
+
+    try {
+      let trigger: 'Auto' | 'Manual' = 'Manual';
+      let force = true;
+      let resumeJobId: string | undefined;
+      const contentType = (request.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        const parsedBody = await readJsonBody(request);
+        if (parsedBody.ok && parsedBody.data && typeof parsedBody.data === 'object') {
+          const b = parsedBody.data as {
+            trigger?: string;
+            force?: boolean;
+            resumeJobId?: string;
+          };
+          if (b.trigger === 'Auto') {
+            trigger = 'Auto';
+            force = typeof b.force === 'boolean' ? b.force : false;
+          } else if (typeof b.force === 'boolean') {
+            force = b.force;
+          }
+          if (typeof b.resumeJobId === 'string' && b.resumeJobId.trim()) {
+            resumeJobId = b.resumeJobId.trim();
+          }
+        }
+      }
+      const started = await startSyncJobWorker(env, { trigger, force, resumeJobId });
+      return jsonResponse(
+        request,
+        env,
+        started,
+        started.statusCode ?? (started.ok ? 200 : 400),
+        { 'Cache-Control': 'no-store' }
+      );
+    } catch (error) {
+      console.error('POST /api/sync-production/start error:', error);
+      const safe = toSafeClientErrorWorker(error, 'Failed to start batch sync job.');
+      return jsonResponse(request, env, { ok: false, error: safe }, 500);
+    }
+  }
+
+  if (method === 'POST' && path === '/api/sync-production/step') {
+    const limited = await enforceRateLimit(request, env, {
+      name: 'api-sync-step',
+      windowMs: 5 * 60_000,
+      maxRequests: 300,
+      message: 'Too many sync batch steps in progress. Please wait briefly.',
+    });
+    if (limited) return limited;
+
+    const denied = await requireAdminWorker(request, env);
+    if (denied) return denied;
+
+    try {
+      const parsedBody = await readJsonBody(request);
+      if (!parsedBody.ok || !parsedBody.data || typeof parsedBody.data !== 'object') {
+        return jsonResponse(
+          request,
+          env,
+          { ok: false, error: parsedBody.ok ? 'Missing sync jobId.' : parsedBody.error },
+          parsedBody.ok ? 400 : parsedBody.status
+        );
+      }
+      const b = parsedBody.data as { jobId?: string; resume?: boolean };
+      const jobId = typeof b.jobId === 'string' ? b.jobId.trim() : '';
+      if (!jobId) {
+        return jsonResponse(request, env, { ok: false, error: 'Missing sync jobId.' }, 400);
+      }
+      const stepRes = await stepSyncJobWorker(env, {
+        jobId,
+        resume: Boolean(b.resume),
+      });
+      return jsonResponse(
+        request,
+        env,
+        stepRes,
+        stepRes.statusCode ?? (stepRes.ok ? 200 : 500),
+        { 'Cache-Control': 'no-store' }
+      );
+    } catch (error) {
+      console.error('POST /api/sync-production/step error:', error);
+      const safe = toSafeClientErrorWorker(error, 'Failed to execute sync batch step.');
+      return jsonResponse(request, env, { ok: false, done: false, canResume: true, error: safe }, 500);
+    }
+  }
+
+  if (method === 'POST' && path === '/api/sync-production/cancel') {
+    const denied = await requireAdminWorker(request, env);
+    if (denied) return denied;
+
+    try {
+      const parsedBody = await readJsonBody(request);
+      if (!parsedBody.ok || !parsedBody.data || typeof parsedBody.data !== 'object') {
+        return jsonResponse(
+          request,
+          env,
+          { ok: false, error: parsedBody.ok ? 'Missing sync jobId.' : parsedBody.error },
+          parsedBody.ok ? 400 : parsedBody.status
+        );
+      }
+      const b = parsedBody.data as { jobId?: string };
+      const jobId = typeof b.jobId === 'string' ? b.jobId.trim() : '';
+      if (!jobId) {
+        return jsonResponse(request, env, { ok: false, error: 'Missing sync jobId.' }, 400);
+      }
+      const cancelled = await cancelSyncJobWorker(env, jobId);
+      return jsonResponse(request, env, cancelled, cancelled.ok ? 200 : 404);
+    } catch (error) {
+      console.error('POST /api/sync-production/cancel error:', error);
+      return jsonResponse(
+        request,
+        env,
+        { ok: false, error: toSafeClientErrorWorker(error, 'Failed to cancel sync job.') },
+        500
       );
     }
   }

@@ -113,6 +113,7 @@ export interface CuttingSheetSyncConfig {
   lastStatus: 'Idle' | 'Success' | 'Error';
   lastMessage: string;
   lastContentHash: string;
+  sourceHashes?: Record<string, string>;
   lastMatchedCount: number;
   lastUnmatchedCount: number;
   lastTotalQty: number;
@@ -140,6 +141,7 @@ export const DEFAULT_CUTTING_SHEET_CONFIG: CuttingSheetSyncConfig = {
   lastStatus: 'Idle',
   lastMessage: 'No online cutting sheet linked yet.',
   lastContentHash: '',
+  sourceHashes: {},
   lastMatchedCount: 0,
   lastUnmatchedCount: 0,
   lastTotalQty: 0,
@@ -154,3 +156,28 @@ export const DEFAULT_CUTTING_SHEET_CONFIG: CuttingSheetSyncConfig = {
 export const CUTTING_SYNC_INTERVAL_OPTIONS: Array<{ value: number; label: string }> = [
   { value: 1440, label: 'Auto-Sync: Daily (1x/day · 02:00 UTC + Manual Sync Now)' },
 ];
+
+export type SyncJobPhase = 'fetch' | 'parse' | 'commit';
+export type SyncJobStatus = 'running' | 'committing' | 'completed' | 'failed' | 'cancelled';
+
+export interface SyncJobProgressSnapshot {
+  jobId: string;
+  status: SyncJobStatus;
+  trigger: 'Auto' | 'Manual';
+  force: boolean;
+  phase: SyncJobPhase;
+  totalSources: number;
+  processedSources: number;
+  currentSourceIndex: number;
+  currentSourceLabel: string;
+  completedSteps: number;
+  estimatedTotalSteps: number;
+  stagedRowsCount: number;
+  matchedRowsCount: number;
+  errorMessage?: string | null;
+  canResume: boolean;
+  startedAtIso: string;
+  updatedAtIso: string;
+  completedAtIso?: string | null;
+  sourceErrors?: string[];
+}

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
+import * as XLSX from 'xlsx';
 import {
   ALLOWED_FACTORIES,
   detectFullQtyReleasedFromText,
@@ -21,6 +22,11 @@ import type {
   SheetValidationIssue,
 } from '../shared/cuttingSheetTypes.ts';
 import type { PersistedWorkspaceData, RecordSheetPatch } from './workspaceLogic.ts';
+
+export type SyncRecordCompact = Pick<
+  PlanningRecord,
+  'id' | 'factory' | 'line' | 'pgNumber' | 'style' | 'isManualRunning' | 'orderStatus'
+>;
 
 export const DEFAULT_MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 
@@ -354,7 +360,7 @@ function fastFnvHash24(input: string): string {
   );
 }
 
-function fastBufferHashHex(
+export function fastBufferHashHex(
   prefix: string,
   parts: Array<{ tag: string; buffer: Uint8Array }>
 ): string {
@@ -400,7 +406,7 @@ function computeProductionRowHash(row: {
   return fastFnvHash24(canonical);
 }
 
-function mergeProductionRowsList(
+export function mergeProductionRowsList(
   rowsList: NormalizedProductionRow[],
   preferAdditiveWithinRole = false
 ): NormalizedProductionRow[] {
@@ -531,18 +537,18 @@ function recordMatchesLineToken(recordLine: string, sheetTokens: string[]): 'exa
   return 'none';
 }
 
-interface RecordLookupIndex {
-  byPg: Map<string, PlanningRecord[]>;
-  byFactoryPg: Map<string, PlanningRecord[]>;
-  byFactory: Map<FactoryName, PlanningRecord[]>;
-  byId: Map<string, PlanningRecord>;
+export interface RecordLookupIndex {
+  byPg: Map<string, SyncRecordCompact[]>;
+  byFactoryPg: Map<string, SyncRecordCompact[]>;
+  byFactory: Map<FactoryName, SyncRecordCompact[]>;
+  byId: Map<string, SyncRecordCompact>;
 }
 
-function buildRecordLookupIndex(records: PlanningRecord[]): RecordLookupIndex {
-  const byPg = new Map<string, PlanningRecord[]>();
-  const byFactoryPg = new Map<string, PlanningRecord[]>();
-  const byFactory = new Map<FactoryName, PlanningRecord[]>();
-  const byId = new Map<string, PlanningRecord>();
+export function buildRecordLookupIndex(records: SyncRecordCompact[]): RecordLookupIndex {
+  const byPg = new Map<string, SyncRecordCompact[]>();
+  const byFactoryPg = new Map<string, SyncRecordCompact[]>();
+  const byFactory = new Map<FactoryName, SyncRecordCompact[]>();
+  const byId = new Map<string, SyncRecordCompact>();
 
   for (const r of records) {
     byId.set(r.id, r);
@@ -576,14 +582,14 @@ function buildRecordLookupIndex(records: PlanningRecord[]): RecordLookupIndex {
 }
 
 function findAllMatchingRecordsForPg(
-  records: PlanningRecord[],
+  records: SyncRecordCompact[],
   factory: FactoryName | null,
   pgNumber: string | null,
   lineRaw: string | null,
   extraCodes: string[] = [],
   index?: RecordLookupIndex
-): PlanningRecord[] {
-  let candidates: PlanningRecord[] = [];
+): SyncRecordCompact[] {
+  let candidates: SyncRecordCompact[] = [];
 
   if (pgNumber) {
     const pgUpper = pgNumber.toUpperCase();
@@ -632,22 +638,22 @@ function findAllMatchingRecordsForPg(
 }
 
 function findAllRecordsForPgAcrossLines(
-  records: PlanningRecord[],
+  records: SyncRecordCompact[],
   factory: FactoryName | null,
   pgNumber: string | null,
   extraCodes: string[] = [],
   index?: RecordLookupIndex
-): PlanningRecord[] {
+): SyncRecordCompact[] {
   return findAllMatchingRecordsForPg(records, factory, pgNumber, null, extraCodes, index);
 }
 
 function pickMatchingRecord(
-  records: PlanningRecord[],
+  records: SyncRecordCompact[],
   factory: FactoryName | null,
   pgNumber: string | null,
   lineRaw: string | null,
   extraCodes: string[] = []
-): PlanningRecord | null {
+): SyncRecordCompact | null {
   const pool = findAllMatchingRecordsForPg(records, factory, pgNumber, lineRaw, extraCodes);
   if (pool.length === 0) return null;
 
@@ -656,6 +662,29 @@ function pickMatchingRecord(
     pool.find((r) => r.orderStatus !== 'Order Closed') ??
     pool[0]
   );
+}
+
+export interface SheetDateBucketDelta {
+  primaryRecordId: string;
+  factory: FactoryName;
+  line: string;
+  pgNumber: string;
+  style: string;
+  allRecordIds: string[];
+  cuttingByDate: Array<[string, number]>;
+  cuttingCumulative: boolean;
+  inputByDate: Array<[string, number]>;
+  inputCumulative: boolean;
+  outputByDate: Array<[string, number]>;
+  outputCumulative: boolean;
+  packingByDate: Array<[string, number]>;
+  packingCumulative: boolean;
+  orderQty: number | null;
+  orderQtyDateIso: string;
+  dailyTargetQty: number | null;
+  dailyTargetDateIso: string;
+  remarks: string[];
+  foFullQtyReleased: boolean;
 }
 
 export interface ParsedSheetResult {
@@ -669,6 +698,7 @@ export interface ParsedSheetResult {
   sampleUnmatched: string[];
   totalQty: number;
   detectedLayout: 'daily_rows' | 'date_matrix' | 'cumulative_pg' | 'pg_tabs_xlsx';
+  dateBuckets?: SheetDateBucketDelta[];
 }
 
 export type SheetSyncRole = 'cutting' | 'output' | 'packing';
@@ -678,7 +708,7 @@ const KNOWN_HARMLESS_NON_METRIC_HEADER =
 
 export function parseSheetRowsMatrix(params: {
   rows: string[][];
-  records: PlanningRecord[];
+  records: SyncRecordCompact[];
   referenceDateIso: string;
   syncMode: CuttingSheetSyncMode;
   defaultFactory?: FactoryName | null;
@@ -1152,7 +1182,7 @@ export function parseSheetRowsMatrix(params: {
       : 'cumulative_pg';
 
   interface GroupedPgData {
-    primaryRecord: PlanningRecord;
+    primaryRecord: SyncRecordCompact;
     allRecordIds: Set<string>;
     cuttingByDate: Map<string, number>;
     latestCuttingDateIso: string;
@@ -1636,6 +1666,32 @@ export function parseSheetRowsMatrix(params: {
     !(isCumulativeCol || isOutputCumulativeCol || isPackingCumulativeCol)
   );
 
+  const dateBuckets: SheetDateBucketDelta[] = [];
+  for (const grp of groupedByPrimaryId.values()) {
+    dateBuckets.push({
+      primaryRecordId: grp.primaryRecord.id,
+      factory: grp.primaryRecord.factory,
+      line: grp.primaryRecord.line,
+      pgNumber: grp.primaryRecord.pgNumber,
+      style: grp.primaryRecord.style,
+      allRecordIds: Array.from(grp.allRecordIds),
+      cuttingByDate: Array.from(grp.cuttingByDate.entries()),
+      cuttingCumulative: isCumulativeCol,
+      inputByDate: Array.from(grp.inputByDate.entries()),
+      inputCumulative: isInputCumulativeCol,
+      outputByDate: Array.from(grp.outputByDate.entries()),
+      outputCumulative: isOutputCumulativeCol,
+      packingByDate: Array.from(grp.packingByDate.entries()),
+      packingCumulative: isPackingCumulativeCol,
+      orderQty: isMetricOnlyRole ? null : grp.orderQty,
+      orderQtyDateIso: grp.orderQtyDateIso,
+      dailyTargetQty: isMetricOnlyRole ? null : grp.dailyTargetQty,
+      dailyTargetDateIso: grp.dailyTargetDateIso,
+      remarks: !isMetricOnlyRole ? Array.from(grp.remarks) : [],
+      foFullQtyReleased: isMetricOnlyRole ? false : grp.foFullQtyReleased,
+    });
+  }
+
   return {
     entries,
     recordUpdates,
@@ -1647,16 +1703,18 @@ export function parseSheetRowsMatrix(params: {
     sampleUnmatched,
     totalQty,
     detectedLayout,
+    dateBuckets,
   };
 }
 
 export function parseOnlineCuttingSheetCsv(params: {
   csvText: string;
-  records: PlanningRecord[];
+  records: SyncRecordCompact[];
   referenceDateIso: string;
   syncMode: CuttingSheetSyncMode;
   defaultFactory?: FactoryName;
   sheetRole?: SheetSyncRole;
+  sheetLabel?: string;
   recordIndex?: RecordLookupIndex;
 }): ParsedSheetResult {
   const rows = splitSheetTextRows(params.csvText);
@@ -1666,6 +1724,7 @@ export function parseOnlineCuttingSheetCsv(params: {
     referenceDateIso: params.referenceDateIso,
     syncMode: params.syncMode,
     defaultFactory: params.defaultFactory ?? null,
+    sheetLabel: params.sheetLabel,
     sheetRole: params.sheetRole ?? 'cutting',
     recordIndex: params.recordIndex,
   });
@@ -1783,7 +1842,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
   const latestEntryByRecord = new Map<
     string,
     {
-      record: PlanningRecord;
+      record: SyncRecordCompact;
       dateIso: string;
       qty: number;
       remarks: Set<string>;
@@ -2584,10 +2643,756 @@ export async function convertMasterPlanXlsxToCsv(buffer: Buffer, maxUploadBytes 
     .join('\n');
 }
 
-interface FetchedSheetPayload {
+export interface FetchedSheetPayload {
   kind: 'xlsx' | 'csv';
   buffer: Buffer;
   text: string;
+}
+
+export interface CuttingSheetSourceDescriptor {
+  sourceKey: string;
+  label: string;
+  url: string;
+  defaultFactory?: FactoryName;
+  sheetRole: SheetSyncRole;
+}
+
+export function collectConfiguredSheetSources(
+  cfg: CuttingSheetSyncConfig
+): CuttingSheetSourceDescriptor[] {
+  const primaryUrl = (cfg.sheetUrl || '').trim();
+  const factoryUrlEntries = ALLOWED_FACTORIES.map((fac) => ({
+    factory: fac,
+    url: (cfg.factoryUrls?.[fac] || '').trim(),
+  })).filter((x) => Boolean(x.url));
+  const outputPrimaryUrl = (cfg.outputSheetUrl || '').trim();
+  const outputFactoryUrlEntries = ALLOWED_FACTORIES.map((fac) => ({
+    factory: fac,
+    url: (cfg.outputFactoryUrls?.[fac] || '').trim(),
+  })).filter((x) => Boolean(x.url));
+  const packingPrimaryUrl = (cfg.packingSheetUrl || '').trim();
+  const packingFactoryUrlEntries = ALLOWED_FACTORIES.map((fac) => ({
+    factory: fac,
+    url: (cfg.packingFactoryUrls?.[fac] || '').trim(),
+  })).filter((x) => Boolean(x.url));
+
+  const sources: CuttingSheetSourceDescriptor[] = [];
+
+  for (const item of factoryUrlEntries) {
+    sources.push({
+      sourceKey: `cutting:${item.factory}`,
+      label: item.factory,
+      url: item.url,
+      defaultFactory: item.factory,
+      sheetRole: 'cutting',
+    });
+  }
+  if (primaryUrl && !factoryUrlEntries.some((x) => x.url === primaryUrl)) {
+    sources.push({
+      sourceKey: 'cutting:combined',
+      label: 'Main Sheet',
+      url: primaryUrl,
+      sheetRole: 'cutting',
+    });
+  }
+  for (const item of outputFactoryUrlEntries) {
+    sources.push({
+      sourceKey: `output:${item.factory}`,
+      label: `${item.factory} Output`,
+      url: item.url,
+      defaultFactory: item.factory,
+      sheetRole: 'output',
+    });
+  }
+  if (
+    outputPrimaryUrl &&
+    !outputFactoryUrlEntries.some((x) => x.url === outputPrimaryUrl)
+  ) {
+    sources.push({
+      sourceKey: 'output:combined',
+      label: 'Main Output Sheet',
+      url: outputPrimaryUrl,
+      sheetRole: 'output',
+    });
+  }
+  for (const item of packingFactoryUrlEntries) {
+    sources.push({
+      sourceKey: `packing:${item.factory}`,
+      label: `${item.factory} Packing`,
+      url: item.url,
+      defaultFactory: item.factory,
+      sheetRole: 'packing',
+    });
+  }
+  if (
+    packingPrimaryUrl &&
+    !packingFactoryUrlEntries.some((x) => x.url === packingPrimaryUrl)
+  ) {
+    sources.push({
+      sourceKey: 'packing:combined',
+      label: 'Main Packing Sheet',
+      url: packingPrimaryUrl,
+      sheetRole: 'packing',
+    });
+  }
+
+  return sources;
+}
+
+/**
+ * Quote-aware O(N) CSV/TSV line boundary slicer for bounded Cloudflare Worker batches.
+ * Scans char codes directly without allocating cell strings across the entire file.
+ */
+export function splitCsvRawRecordSlices(
+  rawText: string,
+  maxDataRows = 120
+): {
+  headerPrefix: string;
+  chunks: string[];
+  totalDataRows: number;
+} {
+  const clean = rawText.replace(/^\uFEFF/, '');
+  const lineRanges: Array<[number, number]> = [];
+  let start = 0;
+  let inQuotes = false;
+  const len = clean.length;
+
+  for (let i = 0; i < len; i++) {
+    const ch = clean.charCodeAt(i);
+    if (ch === 34 /* " */) {
+      if (inQuotes && i + 1 < len && clean.charCodeAt(i + 1) === 34) {
+        i += 1; // skip escaped quote ""
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes && (ch === 10 /* \n */ || ch === 13 /* \r */)) {
+      if (i > start) {
+        lineRanges.push([start, i]);
+      }
+      if (ch === 13 && i + 1 < len && clean.charCodeAt(i + 1) === 10) {
+        i += 1;
+      }
+      start = i + 1;
+    }
+  }
+  if (start < len) {
+    lineRanges.push([start, len]);
+  }
+
+  // Filter out purely whitespace lines using fast substring trim check
+  const nonEmptyRanges: Array<[number, number]> = [];
+  for (const [s, e] of lineRanges) {
+    let hasNonSpace = false;
+    for (let j = s; j < e; j++) {
+      const code = clean.charCodeAt(j);
+      if (code !== 32 && code !== 9 && code !== 13 && code !== 10) {
+        hasNonSpace = true;
+        break;
+      }
+    }
+    if (hasNonSpace) nonEmptyRanges.push([s, e]);
+  }
+
+  if (nonEmptyRanges.length < 2) {
+    return { headerPrefix: '', chunks: [], totalDataRows: 0 };
+  }
+
+  // Detect header row among first 15 non-empty lines identically to parseSheetRowsMatrix
+  const probeLimit = Math.min(15, nonEmptyRanges.length);
+  const probeLines: string[] = [];
+  for (let i = 0; i < probeLimit; i++) {
+    probeLines.push(clean.slice(nonEmptyRanges[i][0], nonEmptyRanges[i][1]));
+  }
+  const probeText = probeLines.join('\n');
+  const probeRows = splitSheetTextRows(probeText);
+  let headerIdx = -1;
+  for (let i = 0; i < probeRows.length; i++) {
+    const joined = probeRows[i].map(normalizeHeader).join(' | ');
+    const hasPgHeader = /\bpg\b|pg#|pg no|pg number|\bp\s*g\b/.test(joined);
+    const hasPoOrStyleOrLine =
+      /\bpo\b|po no|po#|po number|purchase order|\bstyle\b|\bline\b|\bfloor\b|\bdate\b/.test(joined);
+    const hasProdCol =
+      /cut|pack|packed|packing|output|sew|sewing|prod|production|finish|carton|ctn|poly|qty|pcs|total|ttl|factory|unit|date|line|floor|target|fo/.test(
+        joined
+      ) || probeRows[i].some((c) => parseFlexibleSheetDate(c, new Date().getFullYear()) !== null);
+    if (
+      (hasPgHeader && hasProdCol) ||
+      (hasPoOrStyleOrLine && /\b(cut|cutting|output|sew|sewing|pack|packed|packing)\b/.test(joined))
+    ) {
+      headerIdx = i;
+      break;
+    }
+  }
+  if (headerIdx === -1) headerIdx = 0;
+
+  // Include optional title row (line 0 if headerIdx > 0 for factory detection) + exact header row
+  const headerLines: string[] = [];
+  if (headerIdx > 0) {
+    headerLines.push(clean.slice(nonEmptyRanges[0][0], nonEmptyRanges[0][1]));
+  }
+  headerLines.push(clean.slice(nonEmptyRanges[headerIdx][0], nonEmptyRanges[headerIdx][1]));
+  const headerPrefix = headerLines.join('\n');
+
+  const dataRanges = nonEmptyRanges.slice(headerIdx + 1);
+  if (dataRanges.length === 0) {
+    return { headerPrefix, chunks: [], totalDataRows: 0 };
+  }
+
+  const safeBatch = Math.max(25, Math.min(500, maxDataRows));
+  const chunks: string[] = [];
+  for (let i = 0; i < dataRanges.length; i += safeBatch) {
+    const sliceEndIdx = Math.min(dataRanges.length - 1, i + safeBatch - 1);
+    const chunkBody = clean.slice(dataRanges[i][0], dataRanges[sliceEndIdx][1]);
+    chunks.push(`${headerPrefix}\n${chunkBody}`);
+  }
+
+  return {
+    headerPrefix,
+    chunks,
+    totalDataRows: dataRanges.length,
+  };
+}
+
+function extractSheetJsCellString(rawValue: unknown): string {
+  if (rawValue === null || rawValue === undefined) return '';
+  if (rawValue instanceof Date) {
+    const iso = toIsoDate(
+      rawValue.getUTCFullYear(),
+      rawValue.getUTCMonth(),
+      rawValue.getUTCDate()
+    );
+    return iso ?? '';
+  }
+  if (typeof rawValue === 'number') {
+    return Number.isFinite(rawValue) ? String(rawValue) : '';
+  }
+  if (typeof rawValue === 'boolean') {
+    return rawValue ? 'TRUE' : 'FALSE';
+  }
+  return String(rawValue).trim();
+}
+
+export function parseXlsxSheetNamesLightweight(buffer: Uint8Array): string[] {
+  if (!buffer || buffer.length < 32) {
+    throw new Error('Excel workbook payload is empty or truncated.');
+  }
+  const startsWithPk = buffer[0] === 0x50 && buffer[1] === 0x4b;
+  const isValidZipPk =
+    startsWithPk &&
+    ((buffer[2] === 0x03 && buffer[3] === 0x04) || (buffer[2] === 0x05 && buffer[3] === 0x06));
+  if (startsWithPk && !isValidZipPk) {
+    throw new Error('Corrupt or invalid XLSX ZIP workbook header.');
+  }
+  const wb = XLSX.read(buffer, { type: 'array', bookSheets: true });
+  const names = (wb.SheetNames || []).filter((name) => {
+    const upper = name.trim().toUpperCase();
+    return upper !== 'NOTE' && upper !== 'NOTES';
+  });
+  if (names.length === 0) {
+    throw new Error('Excel workbook contains no readable worksheets.');
+  }
+  return names;
+}
+
+export function parseXlsxSingleSheetSubset(params: {
+  buffer: Uint8Array;
+  sheetNames: string[];
+  records: SyncRecordCompact[];
+  referenceDateIso: string;
+  syncMode: CuttingSheetSyncMode;
+  defaultFactory?: FactoryName | null;
+  sourceLabel?: string;
+  sheetRole?: SheetSyncRole;
+  recordIndex?: RecordLookupIndex;
+}): ParsedSheetResult {
+  const recordIndex = params.recordIndex ?? buildRecordLookupIndex(params.records);
+  const sheetRole = params.sheetRole ?? 'cutting';
+  const wb = XLSX.read(params.buffer, {
+    type: 'array',
+    sheets: params.sheetNames,
+    cellDates: true,
+    cellStyles: false,
+    cellFormula: false,
+    cellHTML: false,
+    cellNF: false,
+    dense: true,
+  });
+
+  const deltas: Array<{
+    parsed: ParsedSheetResult;
+    sheetName: string;
+  }> = [];
+
+  let inferredFactory: FactoryName | null = params.defaultFactory ?? null;
+  if (!inferredFactory && params.sourceLabel) {
+    inferredFactory = detectFactoryHintFromText(params.sourceLabel);
+  }
+
+  for (const name of params.sheetNames) {
+    const ws = wb.Sheets?.[name];
+    if (!ws) continue;
+    const rawAoa = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+      header: 1,
+      raw: true,
+      defval: '',
+    });
+    const matrix: string[][] = [];
+    for (const row of rawAoa) {
+      if (!Array.isArray(row)) continue;
+      const cells: string[] = [];
+      let hasVal = false;
+      const maxC = Math.min(row.length, 45);
+      for (let c = 0; c < maxC; c++) {
+        const s = extractSheetJsCellString(row[c]);
+        if (s) hasVal = true;
+        cells.push(s);
+      }
+      if (hasVal) matrix.push(cells);
+    }
+    if (matrix.length < 2) continue;
+
+    const upperName = name.toUpperCase();
+    const isExplicitPackingTab = /PACK|FINISH/.test(upperName);
+    const isExplicitOutputTab = !isExplicitPackingTab && /\bOUTPUT\b|SEWING|PRODUCTION/.test(upperName);
+    const tabFactory = inferredFactory ?? detectFactoryHintFromText(name);
+    const effectiveRole: SheetSyncRole =
+      sheetRole === 'output' || isExplicitOutputTab
+        ? 'output'
+        : sheetRole === 'packing' || isExplicitPackingTab
+          ? 'packing'
+          : 'cutting';
+
+    // Check for individual PG# tab metadata block (rows 1..10 key/value + daily cutting/output/packing table)
+    const fallbackYear = Number(params.referenceDateIso.slice(0, 4)) || new Date().getFullYear();
+    let pgFromMeta: string | null = null;
+    let lineFromMeta: string | null = null;
+    let styleFromMeta = '';
+    let dailyTargetFromMeta: number | null = null;
+    let outputFromMeta: number | null = null;
+    let packFromMeta: number | null = null;
+    let remarkFromMeta = '';
+    let releasedFromMeta = false;
+    let topDateIso: string | null = null;
+
+    for (let r = 0; r < Math.min(10, matrix.length); r++) {
+      const row = matrix[r];
+      const k = (row[0] || '').trim().toLowerCase();
+      const v = (row[1] || '').trim();
+      if (k === 'pg' || k === 'pg#' || k === 'pg no') pgFromMeta = normalizePgValue(v);
+      else if (k === 'line' || k === 'line no') lineFromMeta = v;
+      else if (k === 'des' || k === 'style') styleFromMeta = v;
+      else if (/per\s*day\s*target|daily\s*target|target\s*\/?\s*day/.test(k)) {
+        const tv = parseNumericCell(v);
+        if (tv) dailyTargetFromMeta = tv;
+      } else if (/^(output|output\s*qty|sewing\s*output|sew\s*output|ttl\s*output|total\s*output)$/.test(k)) {
+        const ov = parseNumericCell(v);
+        if (ov) outputFromMeta = ov;
+      } else if (/^(packing|packed|packing\s*qty|packed\s*qty|ttl\s*pack|total\s*pack)$/.test(k)) {
+        const pv = parseNumericCell(v);
+        if (pv) packFromMeta = pv;
+      } else if (/remark|fo\s*status|release\s*status|summary/.test(k) && v) {
+        remarkFromMeta = remarkFromMeta ? `${remarkFromMeta} · ${v}` : v;
+        if (detectFullQtyReleasedFromText(v)) releasedFromMeta = true;
+      }
+      if (!topDateIso && r < 4) {
+        for (let c = 0; c < Math.min(row.length - 1, 14); c++) {
+          const lbl = (row[c] || '').trim().toLowerCase();
+          if (lbl === 'date' || lbl === 'update date') {
+            const dIso = parseFlexibleSheetDate(row[c + 1] || '', fallbackYear);
+            if (dIso) {
+              topDateIso = dIso;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    const pgTabNumber = pgFromMeta ?? normalizePgValue(name);
+    if (pgTabNumber && (pgFromMeta || dailyTargetFromMeta !== null || outputFromMeta !== null || packFromMeta !== null)) {
+      const extraCodes = extractExtraStyleCodeTokens(`${name} ${styleFromMeta}`);
+      const allMatched = findAllMatchingRecordsForPg(
+        params.records,
+        tabFactory,
+        pgTabNumber,
+        lineFromMeta,
+        extraCodes,
+        recordIndex
+      );
+      const primaryRecord =
+        allMatched.find((rec) => rec.isManualRunning && rec.orderStatus !== 'Order Closed') ??
+        allMatched.find((rec) => rec.orderStatus !== 'Order Closed') ??
+        allMatched[0] ??
+        null;
+
+      if (primaryRecord) {
+        // Check for a daily table inside the PG tab so daily cutting/output/packing rows flow through parseSheetRowsMatrix
+        const enrichedRows = matrix.map((r, idx) => {
+          if (idx === 0) return r;
+          return r;
+        });
+        let tabDelta: ParsedSheetResult | null = null;
+        try {
+          // Inject PG# + Line columns into tabular sub-table if found so parseSheetRowsMatrix matches every row
+          const subParsed = parseSheetRowsMatrix({
+            rows: enrichedRows.map((r) => [pgTabNumber, lineFromMeta || '', styleFromMeta || '', ...r]),
+            records: params.records,
+            referenceDateIso: params.referenceDateIso,
+            syncMode: params.syncMode,
+            defaultFactory: tabFactory,
+            sheetLabel: name,
+            sheetRole: effectiveRole,
+            recordIndex,
+          });
+          tabDelta = subParsed;
+        } catch {
+          tabDelta = null;
+        }
+        const buckets = tabDelta?.dateBuckets ? [...tabDelta.dateBuckets] : [];
+        if (buckets.length === 0 && (dailyTargetFromMeta || outputFromMeta || packFromMeta || remarkFromMeta || releasedFromMeta)) {
+          const allPgRecs = findAllRecordsForPgAcrossLines(
+            params.records,
+            tabFactory,
+            pgTabNumber,
+            extraCodes,
+            recordIndex
+          );
+          buckets.push({
+            primaryRecordId: primaryRecord.id,
+            factory: primaryRecord.factory,
+            line: primaryRecord.line,
+            pgNumber: primaryRecord.pgNumber,
+            style: primaryRecord.style,
+            allRecordIds: (allPgRecs.length > 0 ? allPgRecs : allMatched).map((x) => x.id),
+            cuttingByDate: [],
+            cuttingCumulative: false,
+            inputByDate: [],
+            inputCumulative: false,
+            outputByDate: outputFromMeta ? [[topDateIso || params.referenceDateIso, outputFromMeta]] : [],
+            outputCumulative: true,
+            packingByDate: packFromMeta ? [[topDateIso || params.referenceDateIso, packFromMeta]] : [],
+            packingCumulative: true,
+            orderQty: null,
+            orderQtyDateIso: '',
+            dailyTargetQty: dailyTargetFromMeta,
+            dailyTargetDateIso: topDateIso || params.referenceDateIso,
+            remarks: remarkFromMeta ? [remarkFromMeta] : [],
+            foFullQtyReleased: releasedFromMeta,
+          });
+        }
+        deltas.push({
+          sheetName: name,
+          parsed: {
+            entries: tabDelta?.entries ?? [],
+            recordUpdates: tabDelta?.recordUpdates ?? [],
+            productionRows: tabDelta?.productionRows ?? [],
+            validationIssues: tabDelta?.validationIssues ?? [],
+            unmappedHeaders: tabDelta?.unmappedHeaders ?? [],
+            matchedRows: Math.max(tabDelta?.matchedRows ?? 0, 1),
+            unmatchedCount: tabDelta?.unmatchedCount ?? 0,
+            sampleUnmatched: tabDelta?.sampleUnmatched ?? [],
+            totalQty: tabDelta?.totalQty ?? 0,
+            detectedLayout: 'pg_tabs_xlsx',
+            dateBuckets: buckets,
+          },
+        });
+        continue;
+      }
+    }
+
+    try {
+      const parsed = parseSheetRowsMatrix({
+        rows: matrix,
+        records: params.records,
+        referenceDateIso: params.referenceDateIso,
+        syncMode: params.syncMode,
+        defaultFactory: tabFactory,
+        sheetLabel: name,
+        sheetRole: effectiveRole,
+        recordIndex,
+      });
+      deltas.push({ parsed, sheetName: name });
+    } catch {
+      // Skip non-production helper tabs cleanly
+    }
+  }
+
+  return aggregateChunkDeltasToParsedResult(
+    deltas.map((d) => ({
+      dateBuckets: d.parsed.dateBuckets ?? [],
+      productionRows: d.parsed.productionRows,
+      validationIssues: d.parsed.validationIssues,
+      unmappedHeaders: d.parsed.unmappedHeaders,
+      matchedRows: d.parsed.matchedRows,
+      unmatchedCount: d.parsed.unmatchedCount,
+      sampleUnmatched: d.parsed.sampleUnmatched,
+      detectedLayout: d.parsed.detectedLayout,
+      sheetRole,
+    })),
+    { referenceDateIso: params.referenceDateIso }
+  );
+}
+
+export interface ChunkedSheetDelta {
+  dateBuckets: SheetDateBucketDelta[];
+  productionRows: NormalizedProductionRow[];
+  validationIssues: SheetValidationIssue[];
+  unmappedHeaders: string[];
+  matchedRows: number;
+  unmatchedCount: number;
+  sampleUnmatched: string[];
+  detectedLayout?: ParsedSheetResult['detectedLayout'];
+  sheetRole?: SheetSyncRole;
+}
+
+export function aggregateChunkDeltasToParsedResult(
+  chunks: ChunkedSheetDelta[],
+  options: { referenceDateIso: string }
+): ParsedSheetResult {
+  interface AggBucket {
+    primaryRecordId: string;
+    factory: FactoryName;
+    line: string;
+    pgNumber: string;
+    style: string;
+    allRecordIds: Set<string>;
+    cuttingByDate: Map<string, number>;
+    cuttingCumulative: boolean;
+    inputByDate: Map<string, number>;
+    inputCumulative: boolean;
+    outputByDate: Map<string, number>;
+    outputCumulative: boolean;
+    packingByDate: Map<string, number>;
+    packingCumulative: boolean;
+    orderQty: number | null;
+    orderQtyDateIso: string;
+    dailyTargetQty: number | null;
+    dailyTargetDateIso: string;
+    remarks: Set<string>;
+    foFullQtyReleased: boolean;
+  }
+
+  const byPrimaryId = new Map<string, AggBucket>();
+  const allProdRows: NormalizedProductionRow[] = [];
+  const allIssues: SheetValidationIssue[] = [];
+  const allUnmapped: string[] = [];
+  const sampleUnmatched: string[] = [];
+  let matchedRows = 0;
+  let unmatchedCount = 0;
+  let detectedLayout: ParsedSheetResult['detectedLayout'] = 'daily_rows';
+
+  for (const chunk of chunks) {
+    matchedRows += chunk.matchedRows || 0;
+    unmatchedCount += chunk.unmatchedCount || 0;
+    if (chunk.detectedLayout) detectedLayout = chunk.detectedLayout;
+    for (const s of chunk.sampleUnmatched || []) {
+      if (sampleUnmatched.length < 6 && !sampleUnmatched.includes(s)) {
+        sampleUnmatched.push(s);
+      }
+    }
+    for (const uh of chunk.unmappedHeaders || []) {
+      if (!allUnmapped.includes(uh)) allUnmapped.push(uh);
+    }
+    for (const vi of chunk.validationIssues || []) {
+      if (allIssues.length < 100) allIssues.push(vi);
+    }
+    for (const prow of chunk.productionRows || []) {
+      allProdRows.push(prow);
+    }
+
+    for (const b of chunk.dateBuckets || []) {
+      let cur = byPrimaryId.get(b.primaryRecordId);
+      if (!cur) {
+        cur = {
+          primaryRecordId: b.primaryRecordId,
+          factory: b.factory,
+          line: b.line,
+          pgNumber: b.pgNumber,
+          style: b.style,
+          allRecordIds: new Set(b.allRecordIds),
+          cuttingByDate: new Map(),
+          cuttingCumulative: b.cuttingCumulative,
+          inputByDate: new Map(),
+          inputCumulative: b.inputCumulative,
+          outputByDate: new Map(),
+          outputCumulative: b.outputCumulative,
+          packingByDate: new Map(),
+          packingCumulative: b.packingCumulative,
+          orderQty: null,
+          orderQtyDateIso: '',
+          dailyTargetQty: null,
+          dailyTargetDateIso: '',
+          remarks: new Set(),
+          foFullQtyReleased: false,
+        };
+        byPrimaryId.set(b.primaryRecordId, cur);
+      } else {
+        for (const rid of b.allRecordIds) cur.allRecordIds.add(rid);
+        if (b.cuttingCumulative) cur.cuttingCumulative = true;
+        if (b.inputCumulative) cur.inputCumulative = true;
+        if (b.outputCumulative) cur.outputCumulative = true;
+        if (b.packingCumulative) cur.packingCumulative = true;
+      }
+
+      for (const [dt, q] of b.cuttingByDate) {
+        const prev = cur.cuttingByDate.get(dt) ?? 0;
+        cur.cuttingByDate.set(dt, cur.cuttingCumulative ? Math.max(prev, q) : prev + q);
+      }
+      for (const [dt, q] of b.inputByDate) {
+        const prev = cur.inputByDate.get(dt) ?? 0;
+        cur.inputByDate.set(dt, cur.inputCumulative ? Math.max(prev, q) : prev + q);
+      }
+      for (const [dt, q] of b.outputByDate) {
+        const prev = cur.outputByDate.get(dt) ?? 0;
+        cur.outputByDate.set(dt, cur.outputCumulative ? Math.max(prev, q) : prev + q);
+      }
+      for (const [dt, q] of b.packingByDate) {
+        const prev = cur.packingByDate.get(dt) ?? 0;
+        cur.packingByDate.set(dt, cur.packingCumulative ? Math.max(prev, q) : prev + q);
+      }
+      if (b.orderQty !== null && b.orderQty > 0 && b.orderQtyDateIso >= cur.orderQtyDateIso) {
+        cur.orderQty = b.orderQty;
+        cur.orderQtyDateIso = b.orderQtyDateIso;
+      }
+      if (b.dailyTargetQty !== null && b.dailyTargetQty > 0 && b.dailyTargetDateIso >= cur.dailyTargetDateIso) {
+        cur.dailyTargetQty = b.dailyTargetQty;
+        cur.dailyTargetDateIso = b.dailyTargetDateIso;
+      }
+      for (const rem of b.remarks) {
+        if (rem) cur.remarks.add(rem);
+      }
+      if (b.foFullQtyReleased) cur.foFullQtyReleased = true;
+    }
+  }
+
+  const entries: DailyCuttingEntry[] = [];
+  const recordUpdates: RecordSheetPatch[] = [];
+  const dateBuckets: SheetDateBucketDelta[] = [];
+  let totalQty = 0;
+
+  for (const cur of byPrimaryId.values()) {
+    dateBuckets.push({
+      primaryRecordId: cur.primaryRecordId,
+      factory: cur.factory,
+      line: cur.line,
+      pgNumber: cur.pgNumber,
+      style: cur.style,
+      allRecordIds: Array.from(cur.allRecordIds),
+      cuttingByDate: Array.from(cur.cuttingByDate.entries()),
+      cuttingCumulative: cur.cuttingCumulative,
+      inputByDate: Array.from(cur.inputByDate.entries()),
+      inputCumulative: cur.inputCumulative,
+      outputByDate: Array.from(cur.outputByDate.entries()),
+      outputCumulative: cur.outputCumulative,
+      packingByDate: Array.from(cur.packingByDate.entries()),
+      packingCumulative: cur.packingCumulative,
+      orderQty: cur.orderQty,
+      orderQtyDateIso: cur.orderQtyDateIso,
+      dailyTargetQty: cur.dailyTargetQty,
+      dailyTargetDateIso: cur.dailyTargetDateIso,
+      remarks: Array.from(cur.remarks),
+      foFullQtyReleased: cur.foFullQtyReleased,
+    });
+    const joinedRemark = Array.from(cur.remarks).join(' · ').trim();
+    let finalInput: number | null = null;
+    if (cur.inputByDate.size > 0) {
+      if (cur.inputCumulative) {
+        const latest = Array.from(cur.inputByDate.keys()).sort().pop() || options.referenceDateIso;
+        finalInput = cur.inputByDate.get(latest) ?? null;
+      } else {
+        let sum = 0;
+        for (const q of cur.inputByDate.values()) sum += q;
+        finalInput = sum;
+      }
+    }
+    let finalOutput: number | null = null;
+    if (cur.outputByDate.size > 0) {
+      if (cur.outputCumulative) {
+        const latest = Array.from(cur.outputByDate.keys()).sort().pop() || options.referenceDateIso;
+        finalOutput = cur.outputByDate.get(latest) ?? null;
+      } else {
+        let sum = 0;
+        for (const q of cur.outputByDate.values()) sum += q;
+        finalOutput = sum;
+      }
+    }
+    let finalPacking: number | null = null;
+    if (cur.packingByDate.size > 0) {
+      if (cur.packingCumulative) {
+        const latest = Array.from(cur.packingByDate.keys()).sort().pop() || options.referenceDateIso;
+        finalPacking = cur.packingByDate.get(latest) ?? null;
+      } else {
+        let sum = 0;
+        for (const q of cur.packingByDate.values()) sum += q;
+        finalPacking = sum;
+      }
+    }
+
+    if (
+      cur.orderQty !== null ||
+      cur.dailyTargetQty !== null ||
+      finalInput !== null ||
+      finalOutput !== null ||
+      finalPacking !== null ||
+      joinedRemark.length > 0 ||
+      cur.foFullQtyReleased
+    ) {
+      recordUpdates.push({
+        primaryRecordId: cur.primaryRecordId,
+        recordIds: Array.from(cur.allRecordIds),
+        plannedQty: cur.orderQty,
+        dailyTargetQty: cur.dailyTargetQty,
+        cuttingInputQty: finalInput,
+        outputQty: finalOutput,
+        packingQty: finalPacking,
+        sheetRemark: joinedRemark || undefined,
+        foFullQtyReleased: cur.foFullQtyReleased,
+      });
+    }
+
+    if (cur.cuttingByDate.size > 0) {
+      const latestDate =
+        Array.from(cur.cuttingByDate.keys()).sort().pop() || options.referenceDateIso;
+      let finalCut = 0;
+      if (cur.cuttingCumulative) {
+        finalCut = cur.cuttingByDate.get(latestDate) ?? 0;
+      } else {
+        for (const q of cur.cuttingByDate.values()) finalCut += q;
+      }
+      if (finalCut > 0) {
+        totalQty += finalCut;
+        entries.push({
+          id: `SHEET-${cur.primaryRecordId}-${latestDate}`,
+          dateIso: latestDate,
+          recordId: cur.primaryRecordId,
+          factory: cur.factory,
+          line: cur.line,
+          pgNumber: cur.pgNumber,
+          style: cur.style,
+          cuttingQty: finalCut,
+          remarks: joinedRemark
+            ? `Latest Total Cut (${latestDate}) · ${joinedRemark}`
+            : `Latest Total Cut (${latestDate})`,
+          source: 'sheet',
+        });
+      }
+    }
+  }
+
+  entries.sort((a, b) => b.dateIso.localeCompare(a.dateIso));
+  return {
+    entries,
+    recordUpdates,
+    productionRows: mergeProductionRowsList(allProdRows, false),
+    validationIssues: allIssues,
+    unmappedHeaders: allUnmapped,
+    matchedRows,
+    unmatchedCount,
+    sampleUnmatched,
+    totalQty,
+    detectedLayout,
+    dateBuckets,
+  };
 }
 
 function mergeCookiesFromHeaders(cookieMap: Map<string, string>, headers: Headers): void {
@@ -2733,7 +3538,7 @@ async function fetchSheetPayloadOnce(targetUrl: string, assertUrlSafe: (url: str
   }
 }
 
-async function fetchSheetPayload(
+export async function fetchSheetPayload(
   rawUrl: string,
   assertUrlSafe: (url: string) => Promise<unknown>,
   maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES,
@@ -2770,32 +3575,10 @@ export async function runCuttingSheetSyncCore(params: {
   const maxUploadBytes = deps.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES;
   const state = await deps.getState();
   const cfg = state.cuttingSheetSync;
-  const primaryUrl = (cfg.sheetUrl || '').trim();
-  const factoryUrlEntries = ALLOWED_FACTORIES.map((fac) => ({
-    factory: fac,
-    url: (cfg.factoryUrls?.[fac] || '').trim(),
-  })).filter((x) => Boolean(x.url));
-  const outputPrimaryUrl = (cfg.outputSheetUrl || '').trim();
-  const outputFactoryUrlEntries = ALLOWED_FACTORIES.map((fac) => ({
-    factory: fac,
-    url: (cfg.outputFactoryUrls?.[fac] || '').trim(),
-  })).filter((x) => Boolean(x.url));
-  const packingPrimaryUrl = (cfg.packingSheetUrl || '').trim();
-  const packingFactoryUrlEntries = ALLOWED_FACTORIES.map((fac) => ({
-    factory: fac,
-    url: (cfg.packingFactoryUrls?.[fac] || '').trim(),
-  })).filter((x) => Boolean(x.url));
-
   const nowIso = new Date().toISOString();
+  const sources = collectConfiguredSheetSources(cfg);
 
-  if (
-    !primaryUrl &&
-    factoryUrlEntries.length === 0 &&
-    !outputPrimaryUrl &&
-    outputFactoryUrlEntries.length === 0 &&
-    !packingPrimaryUrl &&
-    packingFactoryUrlEntries.length === 0
-  ) {
+  if (sources.length === 0) {
     const errMsg = 'No online cutting, output, or packing sheet URL configured yet.';
     const nextState = await deps.applySynced({
       replaceSheetEntries: false,
@@ -2815,65 +3598,6 @@ export async function runCuttingSheetSyncCore(params: {
       cuttingSheetSync: nextState.cuttingSheetSync,
       message: errMsg,
     };
-  }
-
-  const sources: Array<{
-    label: string;
-    url: string;
-    defaultFactory?: FactoryName;
-    sheetRole: SheetSyncRole;
-  }> = [];
-
-  for (const item of factoryUrlEntries) {
-    sources.push({
-      label: item.factory,
-      url: item.url,
-      defaultFactory: item.factory,
-      sheetRole: 'cutting',
-    });
-  }
-  if (primaryUrl && !factoryUrlEntries.some((x) => x.url === primaryUrl)) {
-    sources.push({
-      label: 'Main Sheet',
-      url: primaryUrl,
-      sheetRole: 'cutting',
-    });
-  }
-  for (const item of outputFactoryUrlEntries) {
-    sources.push({
-      label: `${item.factory} Output`,
-      url: item.url,
-      defaultFactory: item.factory,
-      sheetRole: 'output',
-    });
-  }
-  if (
-    outputPrimaryUrl &&
-    !outputFactoryUrlEntries.some((x) => x.url === outputPrimaryUrl)
-  ) {
-    sources.push({
-      label: 'Main Output Sheet',
-      url: outputPrimaryUrl,
-      sheetRole: 'output',
-    });
-  }
-  for (const item of packingFactoryUrlEntries) {
-    sources.push({
-      label: `${item.factory} Packing`,
-      url: item.url,
-      defaultFactory: item.factory,
-      sheetRole: 'packing',
-    });
-  }
-  if (
-    packingPrimaryUrl &&
-    !packingFactoryUrlEntries.some((x) => x.url === packingPrimaryUrl)
-  ) {
-    sources.push({
-      label: 'Main Packing Sheet',
-      url: packingPrimaryUrl,
-      sheetRole: 'packing',
-    });
   }
 
   const fetchedPayloads: Array<{

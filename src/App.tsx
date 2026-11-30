@@ -46,6 +46,7 @@ import type {
   CuttingSheetLinkScope,
   CuttingSheetSyncConfig,
   NormalizedProductionRow,
+  SyncJobProgressSnapshot,
 } from './shared/cuttingSheetTypes.ts';
 import { Sidebar } from './components/Sidebar.tsx';
 import type { NavTab } from './components/Sidebar.tsx';
@@ -80,7 +81,6 @@ import {
   writeStoredAdminToken,
 } from './lib/adminSession.ts';
 import {
-  BACKGROUND_SYNC_INTERVAL_MS,
   HttpStatusError,
   SYNC_FOCUS_COOLDOWN_MS,
   SYNC_REQUEST_TIMEOUT_MS,
@@ -253,6 +253,7 @@ export default function App() {
     toIso: '',
   });
   const dateRangeActive = Boolean(dateRangeFilter.fromIso || dateRangeFilter.toIso);
+  const [batchSyncProgress, setBatchSyncProgress] = useState<SyncJobProgressSnapshot | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [shehreenOpen, setShehreenOpen] = useState(false);
   const [appLinkModalOpen, setAppLinkModalOpen] = useState(false);
@@ -541,7 +542,7 @@ export default function App() {
     };
   }, [portalRoute, buildHeaders, loadWorkspaceFromServer, setSessionToken]);
 
-  // Stabilize background sync refs so 15s background polling interval stays stable without recreating
+  // Stabilize refs used during Admin workspace updates and manual sync
   const cuttingSyncRefs = useRef({
     lastUpdatedAtIso: cuttingSheetSync.lastUpdatedAtIso,
     lastCheckedAtIso: cuttingSheetSync.lastCheckedAtIso,
@@ -555,10 +556,36 @@ export default function App() {
     records,
   };
 
-  // Smart 15-second background workspace synchronization + progressive-backoff reconnection (Zero full-page reloads)
+  // Event-driven Admin workspace version check (focus/online) + progressive-backoff reconnection & active batch job restore
   useEffect(() => {
     if (portalRoute !== 'control_tower' || !adminUnlocked) return;
     let active = true;
+
+    void (async () => {
+      if (isBrowserOffline()) return;
+      try {
+        const res = await fetch(apiUrl('/api/sync-production/status'), {
+          credentials: 'include',
+          cache: 'no-store',
+          headers: buildHeaders(false),
+        });
+        if (!active || !res.ok) return;
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          job?: SyncJobProgressSnapshot | null;
+        } | null;
+        if (!active || !data?.job) return;
+        if (
+          data.job.status === 'running' ||
+          data.job.status === 'committing' ||
+          (data.job.status === 'failed' && data.job.canResume)
+        ) {
+          setBatchSyncProgress((prev) => prev ?? data.job ?? null);
+        }
+      } catch {
+        // Ignore non-blocking status restore errors
+      }
+    })();
 
     const clearReconnectTimer = () => {
       if (reconnectTimerRef.current !== null) {
@@ -781,12 +808,6 @@ export default function App() {
       }
     };
 
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void runAdminBackgroundSync(false);
-      }
-    }, BACKGROUND_SYNC_INTERVAL_MS);
-
     const handleFocusOrVisibility = () => {
       if (document.visibilityState === 'visible') {
         void runAdminBackgroundSync(false);
@@ -810,7 +831,6 @@ export default function App() {
 
     return () => {
       active = false;
-      window.clearInterval(timer);
       window.removeEventListener('focus', handleFocusOrVisibility);
       document.removeEventListener('visibilitychange', handleFocusOrVisibility);
       window.removeEventListener('online', handleOnline);
@@ -1881,9 +1901,33 @@ export default function App() {
     }
   };
 
+  const handleCancelBatchSync = async (jobId: string): Promise<void> => {
+    if (isEditingLocked || !jobId) return;
+    try {
+      const res = await fetch(apiUrl('/api/sync-production/cancel'), {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildHeaders(true),
+        body: JSON.stringify({ jobId }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        job?: SyncJobProgressSnapshot;
+      } | null;
+      if (data?.job) {
+        setBatchSyncProgress(data.job);
+      } else if (res.ok) {
+        setBatchSyncProgress(null);
+      }
+    } catch {
+      // ignore cancel network glitches cleanly
+    }
+  };
+
   const handleTriggerCuttingSheetSync = async (options?: {
     trigger?: 'Auto' | 'Manual';
     force?: boolean;
+    resumeJobId?: string;
   }): Promise<{
     ok: boolean;
     message: string;
@@ -1895,60 +1939,139 @@ export default function App() {
     }
     const trigger = options?.trigger ?? 'Manual';
     const force = options?.force ?? trigger === 'Manual';
+    const resumeJobId = options?.resumeJobId;
+
     try {
-      const res = await fetch(apiUrl('/api/sync-production'), {
+      const startRes = await fetch(apiUrl('/api/sync-production/start'), {
         method: 'POST',
         credentials: 'include',
         cache: 'no-store',
         headers: buildHeaders(true),
-        body: JSON.stringify({ trigger, force }),
+        body: JSON.stringify({ trigger, force, resumeJobId }),
       });
-      const data = (await res.json()) as {
+      const startData = (await startRes.json()) as {
         ok?: boolean;
-        updated?: boolean;
-        message?: string;
+        resumed?: boolean;
+        activeConflict?: boolean;
+        job?: SyncJobProgressSnapshot;
         error?: string;
-        records?: PlanningRecord[];
-        cuttingEntries?: DailyCuttingEntry[];
-        productionRows?: NormalizedProductionRow[];
-        cuttingSheetSync?: CuttingSheetSyncConfig;
       };
-      if (data.cuttingSheetSync) {
-        setCuttingSheetSync(data.cuttingSheetSync);
+
+      if (!startRes.ok || !startData.ok || !startData.job) {
+        if (startData.job) setBatchSyncProgress(startData.job);
+        return {
+          ok: false,
+          message:
+            startData.error ||
+            'Could not start online sheet sync job. Existing production data remains safe.',
+        };
       }
-      if (Array.isArray(data.productionRows)) {
-        setProductionRows(data.productionRows);
+
+      let currentJob = startData.job;
+      setBatchSyncProgress(currentJob);
+      let firstStep = true;
+      let busyRetries = 0;
+
+      for (let guard = 0; guard < 250; guard++) {
+        const stepRes = await fetch(apiUrl('/api/sync-production/step'), {
+          method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
+          headers: buildHeaders(true),
+          body: JSON.stringify({
+            jobId: currentJob.jobId,
+            resume: firstStep && Boolean(resumeJobId),
+          }),
+        });
+        firstStep = false;
+
+        const stepData = (await stepRes.json().catch(() => null)) as {
+          ok?: boolean;
+          done?: boolean;
+          busy?: boolean;
+          canResume?: boolean;
+          error?: string;
+          job?: SyncJobProgressSnapshot;
+          result?: {
+            updated?: boolean;
+            message?: string;
+            records?: PlanningRecord[];
+            cuttingEntries?: DailyCuttingEntry[];
+            productionRows?: NormalizedProductionRow[];
+            cuttingSheetSync?: CuttingSheetSyncConfig;
+          };
+        } | null;
+
+        if (stepData?.job) {
+          currentJob = stepData.job;
+          setBatchSyncProgress(currentJob);
+        }
+
+        if (stepData?.busy && busyRetries < 12) {
+          busyRetries += 1;
+          await new Promise((r) => window.setTimeout(r, 450));
+          continue;
+        }
+        busyRetries = 0;
+
+        if (!stepRes.ok || !stepData?.ok) {
+          return {
+            ok: false,
+            message:
+              stepData?.error ||
+              'Sheet sync paused on a failed batch. Existing production data is preserved — click Resume Failed Batch to continue.',
+          };
+        }
+
+        if (stepData.done) {
+          const finalResult = stepData.result;
+          if (finalResult?.cuttingSheetSync) {
+            setCuttingSheetSync(finalResult.cuttingSheetSync);
+          }
+          if (Array.isArray(finalResult?.productionRows)) {
+            setProductionRows(finalResult.productionRows);
+          }
+          if (finalResult?.updated || trigger === 'Manual') {
+            const nextRecords =
+              Array.isArray(finalResult?.records) && finalResult.records.length > 0
+                ? finalResult.records
+                : records;
+            if (Array.isArray(finalResult?.records) && finalResult.records.length > 0) {
+              setRecords(finalResult.records);
+              setHasCustomEdits(true);
+            }
+            const nextCutting = Array.isArray(finalResult?.cuttingEntries)
+              ? finalResult.cuttingEntries
+              : cuttingEntries;
+            if (Array.isArray(finalResult?.cuttingEntries)) {
+              setCuttingEntries(finalResult.cuttingEntries);
+              setHasCustomEdits(true);
+            }
+            if (
+              meta &&
+              (Array.isArray(finalResult?.records) || Array.isArray(finalResult?.cuttingEntries))
+            ) {
+              saveLocalBackup(meta, nextRecords, nextCutting);
+            }
+            setLastAdminSyncedAt(formatCurrentTimeLabel());
+          }
+          return {
+            ok: true,
+            updated: Boolean(finalResult?.updated),
+            message: finalResult?.message || 'Sheet sync finished.',
+          };
+        }
       }
-      if (data.updated || trigger === 'Manual') {
-        const nextRecords =
-          Array.isArray(data.records) && data.records.length > 0 ? data.records : records;
-        if (Array.isArray(data.records) && data.records.length > 0) {
-          setRecords(data.records);
-          setHasCustomEdits(true);
-        }
-        const nextCutting = Array.isArray(data.cuttingEntries)
-          ? data.cuttingEntries
-          : cuttingEntries;
-        if (Array.isArray(data.cuttingEntries)) {
-          setCuttingEntries(data.cuttingEntries);
-          setHasCustomEdits(true);
-        }
-        if (meta && (Array.isArray(data.records) || Array.isArray(data.cuttingEntries))) {
-          saveLocalBackup(meta, nextRecords, nextCutting);
-        }
-        if (data.ok) {
-          setLastAdminSyncedAt(formatCurrentTimeLabel());
-        }
-      }
+
       return {
-        ok: Boolean(data.ok),
-        updated: Boolean(data.updated),
-        message: data.message || data.error || 'Sheet sync finished.',
+        ok: false,
+        message: 'Sheet sync reached batch iteration limit. Click Resume Failed Batch to continue.',
       };
     } catch {
       return {
         ok: false,
-        message: 'Could not reach server to sync online cutting sheet.',
+        message:
+          'Network error while running sheet sync batch. Existing D1 data is safe — retry or resume.',
       };
     }
   };
@@ -2841,6 +2964,8 @@ export default function App() {
                   onSaveCuttingSheetConfig={handleSaveCuttingSheetConfig}
                   onRemoveCuttingSheetLink={handleRemoveCuttingSheetLink}
                   onSyncCuttingSheetNow={handleTriggerCuttingSheetSync}
+                  batchSyncProgress={batchSyncProgress}
+                  onCancelBatchSync={handleCancelBatchSync}
                   onUploadCuttingFile={handleUploadCuttingFile}
                   onAddCuttingEntry={handleAddCuttingEntry}
                   onDeleteCuttingEntry={handleDeleteCuttingEntry}

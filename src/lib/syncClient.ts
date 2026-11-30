@@ -1,6 +1,6 @@
 import { apiUrl } from './apiBase.ts';
 
-export const BACKGROUND_SYNC_INTERVAL_MS = 15_000;
+export const PUBLIC_VERSION_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 export const SYNC_FOCUS_COOLDOWN_MS = 2_500;
 export const SYNC_REQUEST_TIMEOUT_MS = 12_000;
 export const HEALTH_PROBE_TIMEOUT_MS = 5_000;
