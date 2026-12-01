@@ -1,11 +1,14 @@
-import type { DailyCuttingEntry, FactoryName, MasterPlanMeta, PlanningRecord } from '../shared/plannerTypes.ts';
+import { ALLOWED_FACTORIES, type DailyCuttingEntry, type FactoryName, type MasterPlanMeta, type PlanningRecord } from '../shared/plannerTypes.ts';
 import type {
   CuttingSheetLinkRole,
   CuttingSheetLinkScope,
   CuttingSheetSyncConfig,
   CuttingSheetSyncLog,
+  FactorySyncRunStatus,
+  FactorySyncScheduleState,
   NormalizedProductionRow,
   SheetValidationIssue,
+  SyncJobPhase,
 } from '../shared/cuttingSheetTypes.ts';
 import type {
   ReminderDeliveryLog,
@@ -113,6 +116,7 @@ export async function ensureD1Schema(db: D1Database): Promise<void> {
       db.prepare(
         `CREATE TABLE IF NOT EXISTS sync_jobs (
           id TEXT PRIMARY KEY,
+          target_factory TEXT NOT NULL DEFAULT 'ALEX 1',
           status TEXT NOT NULL,
           trigger_type TEXT NOT NULL,
           force INTEGER NOT NULL DEFAULT 0,
@@ -152,7 +156,39 @@ export async function ensureD1Schema(db: D1Database): Promise<void> {
         `CREATE INDEX IF NOT EXISTS idx_sync_job_staging_job_kind
          ON sync_job_staging (job_id, kind, seq)`
       ),
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS factory_sync_schedules (
+          factory TEXT PRIMARY KEY,
+          status TEXT NOT NULL DEFAULT 'Waiting',
+          last_success_at TEXT,
+          last_attempt_at TEXT,
+          next_scheduled_at TEXT,
+          queued INTEGER NOT NULL DEFAULT 0,
+          rows_processed INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          active_job_id TEXT,
+          updated_at TEXT NOT NULL
+        )`
+      ),
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS sync_scheduler_meta (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          enabled INTEGER NOT NULL DEFAULT 0,
+          has_links INTEGER NOT NULL DEFAULT 0,
+          last_dispatch_at_ms INTEGER NOT NULL DEFAULT 0,
+          last_scheduled_factory TEXT,
+          updated_at TEXT NOT NULL
+        )`
+      ),
     ]);
+    // Idempotent migration for existing sync_jobs tables created before target_factory existed
+    try {
+      await db
+        .prepare(`ALTER TABLE sync_jobs ADD COLUMN target_factory TEXT NOT NULL DEFAULT 'ALEX 1'`)
+        .run();
+    } catch {
+      // Column already exists on fresh or migrated databases
+    }
     initializedDbs.add(db);
   } catch (err) {
     initializedDbs.delete(db);
@@ -601,11 +637,18 @@ export async function updateCuttingSheetSyncConfigD1(
   if (patch.enabled === undefined && hasConfiguredSheetLinks(nextSync)) {
     nextSync.enabled = true;
   }
+  const nowIso = new Date().toISOString();
   await saveWorkspaceStateD1(env, {
     ...current,
-    updatedAtIso: new Date().toISOString(),
+    updatedAtIso: nowIso,
     cuttingSheetSync: nextSync,
   });
+  await updateSyncSchedulerMetaD1(env, {
+    enabled: nextSync.enabled ? 1 : 0,
+    has_links: hasConfiguredSheetLinks(nextSync) ? 1 : 0,
+    updated_at: nowIso,
+  });
+  await getFactorySyncSchedulesD1(env);
   return nextSync;
 }
 
@@ -615,10 +658,16 @@ export async function removeCuttingSheetLinkD1(
 ): Promise<CuttingSheetSyncConfig> {
   const current = await getWorkspaceStateD1(env);
   const nextSync = removeCuttingSheetLinkFromConfig(current.cuttingSheetSync, target);
+  const nowIso = new Date().toISOString();
   await saveWorkspaceStateD1(env, {
     ...current,
-    updatedAtIso: new Date().toISOString(),
+    updatedAtIso: nowIso,
     cuttingSheetSync: nextSync,
+  });
+  await updateSyncSchedulerMetaD1(env, {
+    enabled: nextSync.enabled ? 1 : 0,
+    has_links: hasConfiguredSheetLinks(nextSync) ? 1 : 0,
+    updated_at: nowIso,
   });
   return nextSync;
 }
@@ -626,6 +675,7 @@ export async function removeCuttingSheetLinkD1(
 export async function applySyncedCuttingDataD1(
   env: WorkerEnv,
   params: {
+    targetFactory?: FactoryName;
     syncedEntries?: DailyCuttingEntry[];
     replaceSheetEntries: boolean;
     scopedFactories?: FactoryName[];
@@ -639,7 +689,49 @@ export async function applySyncedCuttingDataD1(
   }
 ): Promise<PersistedWorkspaceData> {
   const current = await getWorkspaceStateD1(env);
-  const next = applySyncedCuttingToState(current, params);
+  let effectiveParams = params;
+  if (params.targetFactory) {
+    const tf = params.targetFactory;
+    const recordFactoryMap = new Map<string, FactoryName>();
+    for (const rec of current.records) {
+      recordFactoryMap.set(rec.id, rec.factory);
+    }
+    const filteredEntries = params.syncedEntries
+      ? params.syncedEntries.filter((e) => e.factory === tf)
+      : undefined;
+    const filteredProdRows = params.productionRows
+      ? params.productionRows
+          .filter((r) => r.factory === tf || r.factory === '')
+          .map((r) => (r.factory === '' ? { ...r, factory: tf } : r))
+      : undefined;
+    const filteredUpdates: RecordSheetPatch[] | undefined = params.recordUpdates
+      ? params.recordUpdates
+          .map((u): RecordSheetPatch | null => {
+            const scopedIds = u.recordIds.filter((id) => recordFactoryMap.get(id) === tf);
+            if (scopedIds.length === 0) return null;
+            const primary =
+              u.primaryRecordId && recordFactoryMap.get(u.primaryRecordId) === tf
+                ? u.primaryRecordId
+                : scopedIds[0];
+            return {
+              ...u,
+              primaryRecordId: primary,
+              recordIds: scopedIds,
+            };
+          })
+          .filter((u): u is RecordSheetPatch => u !== null)
+      : undefined;
+
+    effectiveParams = {
+      ...params,
+      syncedEntries: filteredEntries,
+      scopedFactories: [tf],
+      recordUpdates: filteredUpdates,
+      productionRows: filteredProdRows,
+      replaceProductionRows: false,
+    };
+  }
+  const next = applySyncedCuttingToState(current, effectiveParams);
   await saveWorkspaceStateD1(env, next);
   return next;
 }
@@ -704,10 +796,11 @@ export async function clearPendingOtpD1(env: WorkerEnv): Promise<void> {
 // =========================================================================
 export interface SyncJobDbRow {
   id: string;
+  target_factory: FactoryName;
   status: 'running' | 'committing' | 'completed' | 'failed' | 'cancelled';
   trigger_type: 'Auto' | 'Manual';
   force: number;
-  phase: 'fetch' | 'parse' | 'commit';
+  phase: SyncJobPhase;
   total_sources: number;
   processed_sources: number;
   current_source_index: number;
@@ -769,14 +862,15 @@ export async function createSyncJobRowD1(env: WorkerEnv, row: SyncJobDbRow): Pro
   await ensureD1Schema(env.DB);
   await env.DB.prepare(
     `INSERT INTO sync_jobs (
-      id, status, trigger_type, force, phase,
+      id, target_factory, status, trigger_type, force, phase,
       total_sources, processed_sources, current_source_index, current_chunk_index,
       completed_steps, estimated_total_steps, lock_until, step_lock_until,
       error_message, context_json, state_json, started_at, updated_at, completed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       row.id,
+      row.target_factory,
       row.status,
       row.trigger_type,
       row.force,
@@ -1020,4 +1114,248 @@ export async function cleanupOldSyncJobsD1(env: WorkerEnv): Promise<void> {
          )`
     ),
   ]);
+}
+
+// =========================================================================
+// FACTORY-WISE STAGGERED SCHEDULE STATE & LIGHTWEIGHT CRON METADATA
+// =========================================================================
+interface FactoryScheduleDbRow {
+  factory: string;
+  status: string;
+  last_success_at: string | null;
+  last_attempt_at: string | null;
+  next_scheduled_at: string | null;
+  queued: number;
+  rows_processed: number;
+  last_error: string | null;
+  active_job_id: string | null;
+  updated_at: string;
+}
+
+export interface SyncSchedulerMetaRow {
+  enabled: number;
+  has_links: number;
+  last_dispatch_at_ms: number;
+  last_scheduled_factory: string | null;
+  updated_at: string;
+}
+
+const DEFAULT_STAGGER_OFFSET_MINUTES: Record<FactoryName, number> = {
+  'ALEX 1': 0,
+  'ALEX 3': 10,
+  'ALEX 5': 20,
+  'ALEX 12': 30,
+};
+
+function toFactoryScheduleState(row: FactoryScheduleDbRow): FactorySyncScheduleState {
+  const validStatus: FactorySyncRunStatus =
+    row.status === 'Syncing' || row.status === 'Success' || row.status === 'Failed'
+      ? row.status
+      : 'Waiting';
+  return {
+    factory: (ALLOWED_FACTORIES.includes(row.factory as FactoryName)
+      ? row.factory
+      : 'ALEX 1') as FactoryName,
+    status: validStatus,
+    lastSuccessAtIso: row.last_success_at ?? null,
+    lastAttemptAtIso: row.last_attempt_at ?? null,
+    nextScheduledAtIso: row.next_scheduled_at ?? null,
+    queued: Boolean(row.queued),
+    rowsProcessed: Number(row.rows_processed ?? 0),
+    lastError: row.last_error ?? null,
+    activeJobId: row.active_job_id ?? null,
+  };
+}
+
+export async function getFactorySyncSchedulesD1(
+  env: WorkerEnv
+): Promise<FactorySyncScheduleState[]> {
+  await ensureD1Schema(env.DB);
+  const res = await env.DB.prepare(`SELECT * FROM factory_sync_schedules`).all<FactoryScheduleDbRow>();
+  const existing = new Map<FactoryName, FactorySyncScheduleState>();
+  for (const r of res.results ?? []) {
+    if (ALLOWED_FACTORIES.includes(r.factory as FactoryName)) {
+      existing.set(r.factory as FactoryName, toFactoryScheduleState(r));
+    }
+  }
+
+  const missing = ALLOWED_FACTORIES.filter((fac) => !existing.has(fac));
+  if (missing.length > 0) {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    await env.DB.batch(
+      missing.map((fac) => {
+        const nextIso = new Date(nowMs + DEFAULT_STAGGER_OFFSET_MINUTES[fac] * 60_000).toISOString();
+        const seeded: FactorySyncScheduleState = {
+          factory: fac,
+          status: 'Waiting',
+          lastSuccessAtIso: null,
+          lastAttemptAtIso: null,
+          nextScheduledAtIso: nextIso,
+          queued: false,
+          rowsProcessed: 0,
+          lastError: null,
+          activeJobId: null,
+        };
+        existing.set(fac, seeded);
+        return env.DB.prepare(
+          `INSERT OR IGNORE INTO factory_sync_schedules (
+            factory, status, last_success_at, last_attempt_at, next_scheduled_at,
+            queued, rows_processed, last_error, active_job_id, updated_at
+          ) VALUES (?, 'Waiting', NULL, NULL, ?, 0, 0, NULL, NULL, ?)`
+        ).bind(fac, nextIso, nowIso);
+      })
+    );
+  }
+
+  return ALLOWED_FACTORIES.map((fac) => existing.get(fac)!);
+}
+
+export async function upsertFactorySyncScheduleD1(
+  env: WorkerEnv,
+  factory: FactoryName,
+  patch: Partial<{
+    status: FactorySyncRunStatus;
+    lastSuccessAtIso: string | null;
+    lastAttemptAtIso: string | null;
+    nextScheduledAtIso: string | null;
+    queued: boolean;
+    rowsProcessed: number;
+    lastError: string | null;
+    activeJobId: string | null;
+  }>
+): Promise<void> {
+  await ensureD1Schema(env.DB);
+  const existingRows = await getFactorySyncSchedulesD1(env);
+  const current = existingRows.find((r) => r.factory === factory) ?? {
+    factory,
+    status: 'Waiting' as FactorySyncRunStatus,
+    lastSuccessAtIso: null,
+    lastAttemptAtIso: null,
+    nextScheduledAtIso: null,
+    queued: false,
+    rowsProcessed: 0,
+    lastError: null,
+    activeJobId: null,
+  };
+  const merged = {
+    status: patch.status !== undefined ? patch.status : current.status,
+    lastSuccessAtIso:
+      patch.lastSuccessAtIso !== undefined ? patch.lastSuccessAtIso : current.lastSuccessAtIso,
+    lastAttemptAtIso:
+      patch.lastAttemptAtIso !== undefined ? patch.lastAttemptAtIso : current.lastAttemptAtIso,
+    nextScheduledAtIso:
+      patch.nextScheduledAtIso !== undefined ? patch.nextScheduledAtIso : current.nextScheduledAtIso,
+    queued: patch.queued !== undefined ? (patch.queued ? 1 : 0) : current.queued ? 1 : 0,
+    rowsProcessed:
+      patch.rowsProcessed !== undefined ? patch.rowsProcessed : current.rowsProcessed,
+    lastError: patch.lastError !== undefined ? patch.lastError : current.lastError,
+    activeJobId: patch.activeJobId !== undefined ? patch.activeJobId : current.activeJobId,
+    updatedAt: new Date().toISOString(),
+  };
+
+  await env.DB.prepare(
+    `INSERT INTO factory_sync_schedules (
+      factory, status, last_success_at, last_attempt_at, next_scheduled_at,
+      queued, rows_processed, last_error, active_job_id, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(factory) DO UPDATE SET
+      status = excluded.status,
+      last_success_at = excluded.last_success_at,
+      last_attempt_at = excluded.last_attempt_at,
+      next_scheduled_at = excluded.next_scheduled_at,
+      queued = excluded.queued,
+      rows_processed = excluded.rows_processed,
+      last_error = excluded.last_error,
+      active_job_id = excluded.active_job_id,
+      updated_at = excluded.updated_at`
+  )
+    .bind(
+      factory,
+      merged.status,
+      merged.lastSuccessAtIso,
+      merged.lastAttemptAtIso,
+      merged.nextScheduledAtIso,
+      merged.queued,
+      merged.rowsProcessed,
+      merged.lastError,
+      merged.activeJobId,
+      merged.updatedAt
+    )
+    .run();
+}
+
+export async function getSyncSchedulerMetaD1(env: WorkerEnv): Promise<SyncSchedulerMetaRow> {
+  await ensureD1Schema(env.DB);
+  const row = await env.DB.prepare(
+    `SELECT enabled, has_links, last_dispatch_at_ms, last_scheduled_factory, updated_at
+     FROM sync_scheduler_meta
+     WHERE id = 1`
+  ).first<SyncSchedulerMetaRow>();
+  if (row) return row;
+
+  // One-time seed from workspace_state so idle cron invocations avoid parsing workspace_state
+  const ws = await getWorkspaceStateD1(env);
+  const enabled = ws.cuttingSheetSync.enabled ? 1 : 0;
+  const hasLinks = hasConfiguredSheetLinks(ws.cuttingSheetSync) ? 1 : 0;
+  const nowIso = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO sync_scheduler_meta (
+      id, enabled, has_links, last_dispatch_at_ms, last_scheduled_factory, updated_at
+    ) VALUES (1, ?, ?, 0, NULL, ?)`
+  )
+    .bind(enabled, hasLinks, nowIso)
+    .run();
+
+  return {
+    enabled,
+    has_links: hasLinks,
+    last_dispatch_at_ms: 0,
+    last_scheduled_factory: null,
+    updated_at: nowIso,
+  };
+}
+
+export async function updateSyncSchedulerMetaD1(
+  env: WorkerEnv,
+  patch: Partial<SyncSchedulerMetaRow>
+): Promise<void> {
+  await ensureD1Schema(env.DB);
+  const cur = await env.DB.prepare(
+    `SELECT enabled, has_links, last_dispatch_at_ms, last_scheduled_factory, updated_at
+     FROM sync_scheduler_meta
+     WHERE id = 1`
+  ).first<SyncSchedulerMetaRow>();
+  const next: SyncSchedulerMetaRow = {
+    enabled: patch.enabled !== undefined ? patch.enabled : (cur?.enabled ?? 0),
+    has_links: patch.has_links !== undefined ? patch.has_links : (cur?.has_links ?? 0),
+    last_dispatch_at_ms:
+      patch.last_dispatch_at_ms !== undefined
+        ? patch.last_dispatch_at_ms
+        : (cur?.last_dispatch_at_ms ?? 0),
+    last_scheduled_factory:
+      patch.last_scheduled_factory !== undefined
+        ? patch.last_scheduled_factory
+        : (cur?.last_scheduled_factory ?? null),
+    updated_at: patch.updated_at ?? new Date().toISOString(),
+  };
+  await env.DB.prepare(
+    `INSERT INTO sync_scheduler_meta (
+      id, enabled, has_links, last_dispatch_at_ms, last_scheduled_factory, updated_at
+    ) VALUES (1, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      enabled = excluded.enabled,
+      has_links = excluded.has_links,
+      last_dispatch_at_ms = excluded.last_dispatch_at_ms,
+      last_scheduled_factory = excluded.last_scheduled_factory,
+      updated_at = excluded.updated_at`
+  )
+    .bind(
+      next.enabled,
+      next.has_links,
+      next.last_dispatch_at_ms,
+      next.last_scheduled_factory,
+      next.updated_at
+    )
+    .run();
 }

@@ -154,14 +154,44 @@ export const DEFAULT_CUTTING_SHEET_CONFIG: CuttingSheetSyncConfig = {
 };
 
 export const CUTTING_SYNC_INTERVAL_OPTIONS: Array<{ value: number; label: string }> = [
-  { value: 1440, label: 'Auto-Sync: Daily (1x/day · 02:00 UTC + Manual Sync Now)' },
+  { value: 1440, label: 'Auto-Sync: Factory Staggered (10m gap · 1x/day cycle + Manual Sync)' },
 ];
 
-export type SyncJobPhase = 'fetch' | 'parse' | 'commit';
+export type FactorySyncRunStatus = 'Waiting' | 'Syncing' | 'Success' | 'Failed';
+
+export interface FactorySyncScheduleState {
+  factory: FactoryName;
+  status: FactorySyncRunStatus;
+  lastSuccessAtIso: string | null;
+  lastAttemptAtIso: string | null;
+  nextScheduledAtIso: string | null;
+  queued: boolean;
+  rowsProcessed: number;
+  lastError: string | null;
+  activeJobId: string | null;
+}
+
+export interface SyncStepDiagnostic {
+  jobId: string;
+  targetFactory: FactoryName;
+  phase: SyncJobPhase;
+  sourceLabel: string;
+  batchNumber: number;
+  rowsProcessed: number;
+  result: 'ok' | 'unchanged' | 'paused' | 'failed';
+  error?: string;
+  wallMs: number;
+  d1Ms: number;
+  cpuTimeAvailable: false;
+  recordedAtIso: string;
+}
+
+export type SyncJobPhase = 'fetch' | 'client_xlsx' | 'parse' | 'commit';
 export type SyncJobStatus = 'running' | 'committing' | 'completed' | 'failed' | 'cancelled';
 
 export interface SyncJobProgressSnapshot {
   jobId: string;
+  targetFactory: FactoryName;
   status: SyncJobStatus;
   trigger: 'Auto' | 'Manual';
   force: boolean;
@@ -180,4 +210,13 @@ export interface SyncJobProgressSnapshot {
   updatedAtIso: string;
   completedAtIso?: string | null;
   sourceErrors?: string[];
+  requiresClientXlsxExtract?: boolean;
+  clientXlsxSourceIndex?: number;
+  clientXlsxPartsCount?: number;
+  clientXlsxSourceLabel?: string;
+  lastStepWallMs?: number;
+  lastStepD1Ms?: number;
+  lastStepRowsProcessed?: number;
+  cpuTimeAvailable: boolean;
+  stepDiagnostics?: SyncStepDiagnostic[];
 }

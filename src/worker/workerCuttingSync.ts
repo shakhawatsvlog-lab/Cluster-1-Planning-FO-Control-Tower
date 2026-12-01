@@ -2,15 +2,11 @@ import type { Buffer } from 'node:buffer';
 import type { FactoryName } from '../shared/plannerTypes.ts';
 import {
   importCuttingFileBufferCore,
-  runCuttingSheetSyncCore,
   type CuttingSheetSyncDeps,
 } from '../server/cuttingSheetCore.ts';
 import type { WorkerEnv } from './cfTypes.ts';
-import {
-  applySyncedCuttingDataD1,
-  findActiveSyncJobD1,
-  getWorkspaceStateD1,
-} from './d1Store.ts';
+import { applySyncedCuttingDataD1, getWorkspaceStateD1 } from './d1Store.ts';
+import { runStaggeredCronTickWorker } from './workerBatchSync.ts';
 import { MAX_UPLOAD_BYTES, assertSafeExternalUrlWorker } from './workerSecurity.ts';
 
 function buildWorkerSyncDeps(env: WorkerEnv): CuttingSheetSyncDeps {
@@ -21,13 +17,6 @@ function buildWorkerSyncDeps(env: WorkerEnv): CuttingSheetSyncDeps {
     maxUploadBytes: MAX_UPLOAD_BYTES,
     preferCsv: true,
   };
-}
-
-export async function runCuttingSheetSyncWorker(
-  env: WorkerEnv,
-  params: { trigger: 'Auto' | 'Manual'; force?: boolean }
-) {
-  return runCuttingSheetSyncCore(params, buildWorkerSyncDeps(env));
 }
 
 export async function importCuttingFileBufferWorker(
@@ -43,24 +32,5 @@ export async function importCuttingFileBufferWorker(
 }
 
 export async function runScheduledCuttingSheetCheckWorker(env: WorkerEnv): Promise<void> {
-  const activeJob = await findActiveSyncJobD1(env, Date.now());
-  if (activeJob) return;
-
-  const state = await getWorkspaceStateD1(env);
-  const cfg = state.cuttingSheetSync;
-  if (!cfg.enabled) return;
-  const hasUrl =
-    Boolean((cfg.sheetUrl || '').trim()) ||
-    Boolean((cfg.outputSheetUrl || '').trim()) ||
-    Boolean((cfg.packingSheetUrl || '').trim()) ||
-    Object.values(cfg.factoryUrls || {}).some((v) => typeof v === 'string' && Boolean(v.trim())) ||
-    Object.values(cfg.outputFactoryUrls || {}).some(
-      (v) => typeof v === 'string' && Boolean(v.trim())
-    ) ||
-    Object.values(cfg.packingFactoryUrls || {}).some(
-      (v) => typeof v === 'string' && Boolean(v.trim())
-    );
-  if (!hasUrl) return;
-
-  await runCuttingSheetSyncWorker(env, { trigger: 'Auto', force: false });
+  await runStaggeredCronTickWorker(env);
 }

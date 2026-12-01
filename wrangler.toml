@@ -7,9 +7,9 @@ compatibility_flags = ["nodejs_compat"]
 [alias]
 exceljs = "./node_modules/exceljs/dist/exceljs.min.js"
 
-# Free-tier Cron Trigger: runs once daily at 02:00 UTC (08:00 BDT)
+# Free-tier Staggered Cron Trigger: runs every 10 minutes to dispatch 1 factory at a time (10m gap · 1x/day cycle)
 [triggers]
-crons = ["0 2 * * *"]
+crons = ["*/10 * * * *"]
 
 # Cloudflare D1 SQLite Database binding (replace database_id after running `npx wrangler d1 create alex-control-tower-db`)
 [[d1_databases]]

@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -45,6 +47,7 @@ import type {
   CuttingSheetSyncConfig,
   CuttingSheetSyncMode,
   FactorySheetUrlMap,
+  FactorySyncScheduleState,
   NormalizedProductionRow,
   SyncJobProgressSnapshot,
 } from '../shared/cuttingSheetTypes.ts';
@@ -77,11 +80,13 @@ interface DailyCuttingEntryViewProps {
     scope: CuttingSheetLinkScope
   ) => Promise<{ ok: boolean; error?: string }>;
   onSyncCuttingSheetNow: (options?: {
+    targetFactory?: FactoryName;
     trigger?: 'Auto' | 'Manual';
     force?: boolean;
     resumeJobId?: string;
   }) => Promise<{ ok: boolean; message: string; updated?: boolean }>;
   batchSyncProgress?: SyncJobProgressSnapshot | null;
+  factorySchedules?: Partial<Record<FactoryName, FactorySyncScheduleState>>;
   onCancelBatchSync?: (jobId: string) => Promise<void>;
   onUploadCuttingFile: (
     file: File,
@@ -119,6 +124,7 @@ export function DailyCuttingEntryView({
   onRemoveCuttingSheetLink,
   onSyncCuttingSheetNow,
   batchSyncProgress = null,
+  factorySchedules = {},
   onCancelBatchSync,
   onUploadCuttingFile,
   onAddCuttingEntry,
@@ -171,10 +177,11 @@ export function DailyCuttingEntryView({
   );
   const [showSyncLogs, setShowSyncLogs] = useState(false);
   const [showNormalizedRows, setShowNormalizedRows] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [normalizedSearch, setNormalizedSearch] = useState('');
   const [normalizedFactoryFilter, setNormalizedFactoryFilter] = useState<'ALL' | FactoryName>('ALL');
   const [savingConfig, setSavingConfig] = useState(false);
-  const [syncingNow, setSyncingNow] = useState(false);
+  const [syncingFactory, setSyncingFactory] = useState<FactoryName | null>(null);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [uploadFactoryOverride, setUploadFactoryOverride] = useState<FactoryName | 'AUTO'>('AUTO');
   const [syncNotice, setSyncNotice] = useState<{ ok: boolean; text: string } | null>(null);
@@ -482,6 +489,29 @@ export function DailyCuttingEntryView({
     cuttingSheetSync.factoryStatuses,
   ]);
 
+  const activeSyncFactory: FactoryName | null =
+    syncingFactory ??
+    (batchSyncProgress &&
+    (batchSyncProgress.status === 'running' || batchSyncProgress.status === 'committing')
+      ? batchSyncProgress.targetFactory
+      : null);
+
+  const hasFactoryConfiguredLink = (fac: FactoryName): boolean =>
+    Boolean(
+      (factoryUrlsInput[fac] || '').trim() ||
+        (cuttingSheetSync.factoryUrls?.[fac] || '').trim() ||
+        (outputFactoryUrlsInput[fac] || '').trim() ||
+        (cuttingSheetSync.outputFactoryUrls?.[fac] || '').trim() ||
+        (packingFactoryUrlsInput[fac] || '').trim() ||
+        (cuttingSheetSync.packingFactoryUrls?.[fac] || '').trim() ||
+        sheetUrlInput.trim() ||
+        cuttingSheetSync.sheetUrl.trim() ||
+        outputSheetUrlInput.trim() ||
+        (cuttingSheetSync.outputSheetUrl || '').trim() ||
+        packingSheetUrlInput.trim() ||
+        (cuttingSheetSync.packingSheetUrl || '').trim()
+    );
+
   const handleSaveSheetSetup = async (overrideEnabled?: boolean) => {
     setSavingConfig(true);
     setSyncNotice(null);
@@ -506,25 +536,12 @@ export function DailyCuttingEntryView({
     setSavingConfig(false);
     if (res.ok) {
       setSheetEnabled(nextEnabled);
-      if (nextEnabled && hasAnyDraftUrl && overrideEnabled === undefined) {
-        // Immediately collect data after saving new/updated links so user sees results right away
-        setSyncingNow(true);
-        const syncRes = await onSyncCuttingSheetNow({ trigger: 'Manual', force: true });
-        setSyncingNow(false);
-        setSyncNotice({
-          ok: syncRes.ok,
-          text: syncRes.ok
-            ? `Links permanently saved & auto-sync active — ${syncRes.message}`
-            : `Links permanently saved (auto-sync active). First sync check: ${syncRes.message}`,
-        });
-      } else {
-        setSyncNotice({
-          ok: true,
-          text: nextEnabled
-            ? 'All factory cutting, output & packing links saved permanently — Auto-Sync active.'
-            : 'Online sheet settings saved (Auto-Sync paused).',
-        });
-      }
+      setSyncNotice({
+        ok: true,
+        text: nextEnabled
+          ? 'Links saved permanently — staggered factory auto-sync (10-minute gap, 1x/day cycle) is ready. Click any factory Sync Now button to run immediately.'
+          : 'Online sheet settings saved (Auto-Sync paused).',
+      });
     } else {
       setSyncNotice({
         ok: false,
@@ -597,8 +614,16 @@ export function DailyCuttingEntryView({
     }
   };
 
-  const handleTriggerSyncNow = async () => {
-    setSyncingNow(true);
+  const handleTriggerFactorySyncNow = async (factory: FactoryName) => {
+    if (activeSyncFactory && activeSyncFactory !== factory) {
+      setSyncNotice({
+        ok: false,
+        text: `Waiting for ${activeSyncFactory} sync to finish. Only one factory can sync at a time.`,
+      });
+      return;
+    }
+
+    setSyncingFactory(factory);
     setSyncNotice(null);
     const desiredEnabled = hasAnyDraftUrl ? true : sheetEnabled;
     const hasDraftChanges =
@@ -627,7 +652,7 @@ export function DailyCuttingEntryView({
         intervalMinutes: intervalInput,
       });
       if (!saved.ok) {
-        setSyncingNow(false);
+        setSyncingFactory(null);
         setSyncNotice({
           ok: false,
           text: saved.error || 'Please save valid sheet settings first.',
@@ -637,21 +662,26 @@ export function DailyCuttingEntryView({
       setSheetEnabled(desiredEnabled);
     }
 
-    const res = await onSyncCuttingSheetNow({ trigger: 'Manual', force: true });
-    setSyncingNow(false);
+    const res = await onSyncCuttingSheetNow({
+      targetFactory: factory,
+      trigger: 'Manual',
+      force: true,
+    });
+    setSyncingFactory(null);
     setSyncNotice({ ok: res.ok, text: res.message });
   };
 
-  const handleResumeFailedSync = async () => {
-    if (!batchSyncProgress?.jobId) return;
-    setSyncingNow(true);
+  const handleResumeFactorySync = async (factory: FactoryName, jobId: string) => {
+    if (!jobId) return;
+    setSyncingFactory(factory);
     setSyncNotice(null);
     const res = await onSyncCuttingSheetNow({
+      targetFactory: factory,
       trigger: 'Manual',
       force: true,
-      resumeJobId: batchSyncProgress.jobId,
+      resumeJobId: jobId,
     });
-    setSyncingNow(false);
+    setSyncingFactory(null);
     setSyncNotice({ ok: res.ok, text: res.message });
   };
 
@@ -1180,21 +1210,72 @@ export function DailyCuttingEntryView({
             </span>
           </div>
 
-          {/* 4 Separate Factory Link Cards */}
+          {/* 4 Separate Factory Staggered Sync & Link Cards */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {ALLOWED_FACTORIES.map((fac) => {
               const liveStats = perFactorySyncedStats[fac];
               const facStatus = cuttingSheetSync.factoryStatuses?.[fac];
-              const hasSavedLink = Boolean(
-                (factoryUrlsInput[fac] || '').trim() ||
-                  (cuttingSheetSync.factoryUrls?.[fac] || '').trim()
+              const sched = factorySchedules?.[fac];
+              const hasFacLink = hasFactoryConfiguredLink(fac);
+              const isThisFactoryActive = activeSyncFactory === fac;
+              const isOtherFactoryActive = Boolean(activeSyncFactory && activeSyncFactory !== fac);
+              const isJobForThisFactory = batchSyncProgress?.targetFactory === fac;
+              const isThisFactoryFailed =
+                (isJobForThisFactory && batchSyncProgress?.status === 'failed') ||
+                sched?.status === 'Failed';
+              const isQueued = Boolean(sched?.queued);
+              const canResumeThisFactory = Boolean(
+                isJobForThisFactory &&
+                  batchSyncProgress &&
+                  ((batchSyncProgress.status === 'failed' && batchSyncProgress.canResume) ||
+                    (batchSyncProgress.status === 'running' && syncingFactory !== fac))
               );
+
+              const statusBadge = isThisFactoryActive
+                ? {
+                    label: batchSyncProgress?.status === 'committing' ? 'Committing' : 'Syncing',
+                    cls: 'bg-cyan-900/70 border-cyan-500/60 text-cyan-200',
+                  }
+                : isQueued
+                  ? {
+                      label: 'Waiting (Queued)',
+                      cls: 'bg-indigo-900/60 border-indigo-700/60 text-indigo-200',
+                    }
+                  : isThisFactoryFailed
+                    ? {
+                        label: 'Failed',
+                        cls: 'bg-red-900/70 border-red-700/70 text-red-200',
+                      }
+                    : sched?.status === 'Success'
+                      ? {
+                          label: 'Success',
+                          cls: 'bg-emerald-900/60 border-emerald-700/60 text-emerald-200',
+                        }
+                      : {
+                          label: 'Waiting',
+                          cls: 'bg-slate-800 border-slate-700 text-slate-300',
+                        };
+
+              const rowsProcessed = sched?.rowsProcessed ?? liveStats.count;
+              const errorText =
+                (isJobForThisFactory && batchSyncProgress?.status === 'failed'
+                  ? batchSyncProgress.errorMessage
+                  : null) ||
+                sched?.lastError ||
+                (facStatus?.status === 'Error' ? facStatus.message : null);
+
               return (
                 <div
                   key={fac}
-                  className="bg-slate-900/75 border border-slate-800 rounded-lg p-2.5 flex flex-col gap-1.5"
+                  className={`bg-slate-900/75 border rounded-lg p-3 flex flex-col gap-2 ${
+                    isThisFactoryActive
+                      ? 'border-cyan-500/70 ring-1 ring-cyan-500/30'
+                      : isThisFactoryFailed
+                        ? 'border-red-700/70'
+                        : 'border-slate-800'
+                  }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label
                       htmlFor={`fac-url-${fac}`}
                       className="text-xs font-semibold text-white flex items-center gap-1.5"
@@ -1202,24 +1283,15 @@ export function DailyCuttingEntryView({
                       <span className="px-1.5 py-0.5 rounded bg-blue-500/20 border border-blue-400/30 text-blue-200 font-mono text-[11px]">
                         {fac}
                       </span>
-                      <span className="text-slate-300 font-normal">Online Sheet Link</span>
+                      <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${statusBadge.cls}`}>
+                        {statusBadge.label}
+                      </span>
                     </label>
-                    {facStatus?.status === 'Error' ? (
-                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-900/60 border border-red-700/60 text-red-200">
-                        Link Error
-                      </span>
-                    ) : liveStats.count > 0 ? (
-                      <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-900/60 border border-emerald-700/60 text-emerald-200">
-                        {liveStats.count} entries · {liveStats.qty.toLocaleString()} pcs
-                      </span>
-                    ) : hasSavedLink ? (
-                      <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-slate-300">
-                        Linked · Pending Sync
-                      </span>
-                    ) : (
-                      <span className="text-[10px] text-slate-500">Not linked</span>
-                    )}
+                    <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-slate-950/70 border border-slate-800 text-emerald-300">
+                      {liveStats.count} entries · {liveStats.qty.toLocaleString()} pcs
+                    </span>
                   </div>
+
                   <input
                     id={`fac-url-${fac}`}
                     type="url"
@@ -1233,24 +1305,164 @@ export function DailyCuttingEntryView({
                     placeholder={`Paste ${fac} SharePoint / OneDrive / Google Sheet URL`}
                     className="h-9 px-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
-                  {facStatus?.message && (
+
+                  <div className="grid grid-cols-3 gap-1.5 text-[10px] bg-slate-950/60 border border-slate-800/80 rounded-md px-2 py-1.5">
+                    <div className="min-w-0">
+                      <div className="text-slate-400">Last Success</div>
+                      <div className="font-mono text-slate-200 truncate" title={sched?.lastSuccessAtIso || ''}>
+                        {sched?.lastSuccessAtIso
+                          ? new Date(sched.lastSuccessAtIso).toLocaleString()
+                          : 'Never'}
+                      </div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-slate-400">Next Scheduled</div>
+                      <div className="font-mono text-slate-200 truncate" title={sched?.nextScheduledAtIso || ''}>
+                        {sched?.nextScheduledAtIso
+                          ? new Date(sched.nextScheduledAtIso).toLocaleString()
+                          : isAutoSyncOn && hasFacLink
+                            ? '10m Stagger Queue'
+                            : 'Not scheduled'}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-slate-400">Rows Processed</div>
+                      <div className="font-mono font-semibold text-cyan-200">
+                        {rowsProcessed.toLocaleString()}
+                      </div>
+                    </div>
+                  </div>
+
+                  {errorText && (
                     <div
-                      className={`text-[11px] truncate ${
-                        facStatus.status === 'Error' ? 'text-red-300' : 'text-slate-400'
-                      }`}
-                      title={facStatus.message}
+                      className="text-[11px] px-2 py-1 rounded bg-red-950/50 border border-red-800/70 text-red-200 break-words"
+                      title={errorText}
                     >
-                      {facStatus.message}
+                      {errorText}
                     </div>
                   )}
+
+                  {isJobForThisFactory &&
+                    batchSyncProgress &&
+                    (batchSyncProgress.status === 'running' ||
+                      batchSyncProgress.status === 'committing' ||
+                      (batchSyncProgress.status === 'failed' && batchSyncProgress.canResume)) && (
+                      <div
+                        className={`rounded-md border px-2.5 py-1.5 space-y-1 text-[10px] ${
+                          batchSyncProgress.status === 'failed'
+                            ? 'bg-amber-950/40 border-amber-700/70 text-amber-200'
+                            : 'bg-cyan-950/40 border-cyan-800/60 text-cyan-100'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold truncate">
+                            {batchSyncProgress.status === 'failed'
+                              ? `Paused Step ${batchSyncProgress.completedSteps + 1}/${Math.max(1, batchSyncProgress.estimatedTotalSteps)}`
+                              : batchSyncProgress.status === 'committing'
+                                ? `Committing ${fac} to D1...`
+                                : `Batch ${Math.min(batchSyncProgress.completedSteps + 1, Math.max(1, batchSyncProgress.estimatedTotalSteps))}/${Math.max(1, batchSyncProgress.estimatedTotalSteps)} · ${batchSyncProgress.phase}`}
+                          </span>
+                          <span className="font-mono text-slate-300 shrink-0">
+                            {batchSyncProgress.stagedRowsCount.toLocaleString()} rows
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              batchSyncProgress.status === 'failed' ? 'bg-amber-500' : 'bg-cyan-400'
+                            }`}
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                Math.max(
+                                  6,
+                                  Math.round(
+                                    (batchSyncProgress.completedSteps /
+                                      Math.max(1, batchSyncProgress.estimatedTotalSteps)) *
+                                      100
+                                  )
+                                )
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleTriggerFactorySyncNow(fac)}
+                      disabled={
+                        !hasFacLink ||
+                        savingConfig ||
+                        isThisFactoryActive ||
+                        isOtherFactoryActive
+                      }
+                      title={
+                        isOtherFactoryActive && activeSyncFactory
+                          ? `Waiting for ${activeSyncFactory} sync to finish`
+                          : !hasFacLink
+                            ? `Paste a sheet URL for ${fac} first`
+                            : `Synchronize only ${fac}`
+                      }
+                      className="h-8 px-3 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${isThisFactoryActive ? 'animate-spin' : ''}`}
+                      />
+                      <span>
+                        {isThisFactoryActive
+                          ? batchSyncProgress?.status === 'committing'
+                            ? `${fac} — Committing...`
+                            : `${fac} — Syncing...`
+                          : isOtherFactoryActive && activeSyncFactory
+                            ? `Waiting for ${activeSyncFactory} sync to finish`
+                            : `${fac} — Sync Now`}
+                      </span>
+                    </button>
+
+                    <div className="flex items-center gap-1.5">
+                      {isThisFactoryActive &&
+                        batchSyncProgress?.jobId &&
+                        onCancelBatchSync && (
+                          <button
+                            type="button"
+                            onClick={() => void onCancelBatchSync(batchSyncProgress.jobId)}
+                            className="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-rose-900/70 border border-slate-700 hover:border-rose-700/70 text-[11px] font-medium text-slate-200 inline-flex items-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <X className="w-3 h-3" />
+                            <span>Cancel</span>
+                          </button>
+                        )}
+
+                      {canResumeThisFactory && batchSyncProgress?.jobId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleResumeFactorySync(fac, batchSyncProgress.jobId)
+                          }
+                          disabled={Boolean(activeSyncFactory && activeSyncFactory !== fac) || savingConfig}
+                          className="h-8 px-2.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>
+                            {batchSyncProgress.status === 'failed'
+                              ? 'Retry / Resume'
+                              : 'Continue Sync'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
               );
             })}
           </div>
 
-          {/* Schedule + Format + Save/Sync Actions */}
+          {/* Schedule + Format + Save Actions (No Global Sync Now) */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-1 items-end">
-            <div className="lg:col-span-3 flex flex-col gap-1">
+            <div className="lg:col-span-4 flex flex-col gap-1">
               <label htmlFor="sheet-sync-interval" className="text-[11px] font-semibold uppercase tracking-wide text-slate-300">
                 Auto-Check Schedule
               </label>
@@ -1268,7 +1480,7 @@ export function DailyCuttingEntryView({
               </select>
             </div>
 
-            <div className="lg:col-span-4 flex flex-col gap-1">
+            <div className="lg:col-span-5 flex flex-col gap-1">
               <label htmlFor="sheet-sync-mode" className="text-[11px] font-semibold uppercase tracking-wide text-slate-300">
                 Sheet Data Format
               </label>
@@ -1284,24 +1496,15 @@ export function DailyCuttingEntryView({
               </select>
             </div>
 
-            <div className="lg:col-span-5 flex flex-wrap items-center justify-end gap-2">
+            <div className="lg:col-span-3 flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => void handleSaveSheetSetup()}
-                disabled={savingConfig || syncingNow}
-                className="h-9 px-3.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                disabled={savingConfig || Boolean(activeSyncFactory)}
+                className="h-9 px-4 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Save className="w-3.5 h-3.5" />
                 <span>{savingConfig ? 'Saving...' : 'Save Links'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleTriggerSyncNow()}
-                disabled={syncingNow || savingConfig}
-                className="h-9 px-4 rounded-lg bg-gradient-to-r from-cyan-600 to-teal-600 hover:from-cyan-500 hover:to-teal-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-all shadow-sm"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${syncingNow ? 'animate-spin' : ''}`} />
-                <span>{syncingNow ? 'Syncing All Links...' : 'Save Links & Sync Now'}</span>
               </button>
             </div>
           </div>
@@ -1508,7 +1711,7 @@ export function DailyCuttingEntryView({
               <button
                 type="button"
                 onClick={() => cuttingFileInputRef.current?.click()}
-                disabled={uploadingFile || syncingNow}
+                disabled={uploadingFile || Boolean(activeSyncFactory)}
                 className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors shadow-sm"
               >
                 <Upload className={`w-3.5 h-3.5 ${uploadingFile ? 'animate-bounce' : ''}`} />
@@ -1553,19 +1756,29 @@ export function DailyCuttingEntryView({
                     isAutoSyncOn ? 'bg-emerald-400' : 'bg-slate-500'
                   }`}
                 />
-                {isAutoSyncOn ? 'Auto-Sync: Daily (1x/day)' : 'Auto-Sync: OFF'}
+                {isAutoSyncOn ? 'Auto-Sync: Factory Staggered (10m gap)' : 'Auto-Sync: OFF'}
               </span>
 
               <span className="inline-flex items-center gap-1.5">
-                {cuttingSheetSync.lastStatus === 'Error' && syncNotice && !syncNotice.ok ? (
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                {activeSyncFactory ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" />
+                    <span className="text-slate-300">Active Lock:</span>
+                    <span className="font-semibold text-cyan-200">{activeSyncFactory}</span>
+                  </>
+                ) : cuttingSheetSync.lastStatus === 'Error' && syncNotice && !syncNotice.ok ? (
+                  <>
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="text-slate-300">Status:</span>
+                    <span className="font-semibold text-white">{cuttingSheetSync.lastStatus}</span>
+                  </>
                 ) : (
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <>
+                    <Clock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span className="text-slate-300">Lock:</span>
+                    <span className="font-semibold text-white">Idle (1 factory at a time)</span>
+                  </>
                 )}
-                <span className="text-slate-300">Status:</span>
-                <span className="font-semibold text-white">
-                  {cuttingSheetSync.lastStatus === 'Error' && !syncNotice ? 'Ready' : cuttingSheetSync.lastStatus}
-                </span>
               </span>
 
               <span className="text-slate-300">
@@ -1589,67 +1802,6 @@ export function DailyCuttingEntryView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={handleTriggerSyncNow}
-                disabled={
-                  syncingNow ||
-                  savingConfig ||
-                  batchSyncProgress?.status === 'running' ||
-                  batchSyncProgress?.status === 'committing'
-                }
-                className="h-8 px-3 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <RefreshCw
-                  className={`w-3 h-3 ${
-                    syncingNow ||
-                    batchSyncProgress?.status === 'running' ||
-                    batchSyncProgress?.status === 'committing'
-                      ? 'animate-spin'
-                      : ''
-                  }`}
-                />
-                <span>
-                  {batchSyncProgress?.status === 'committing'
-                    ? 'Committing...'
-                    : batchSyncProgress?.status === 'running' || syncingNow
-                      ? 'Syncing...'
-                      : 'Sync Now'}
-                </span>
-              </button>
-
-              {(batchSyncProgress?.status === 'running' ||
-                batchSyncProgress?.status === 'committing') &&
-                onCancelBatchSync && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void onCancelBatchSync(batchSyncProgress.jobId);
-                    }}
-                    className="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-rose-900/70 border border-slate-700 hover:border-rose-700/70 text-[11px] font-medium text-slate-200 inline-flex items-center gap-1 cursor-pointer transition-colors"
-                  >
-                    <X className="w-3 h-3" />
-                    <span>Cancel</span>
-                  </button>
-                )}
-
-              {((batchSyncProgress?.status === 'failed' && batchSyncProgress.canResume) ||
-                (batchSyncProgress?.status === 'running' && !syncingNow)) && (
-                <button
-                  type="button"
-                  onClick={handleResumeFailedSync}
-                  disabled={syncingNow || savingConfig}
-                  className="h-8 px-3 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>
-                    {batchSyncProgress.status === 'failed'
-                      ? 'Resume Failed Batch'
-                      : 'Continue Interrupted Sync'}
-                  </span>
-                </button>
-              )}
-
               {productionRows.length > 0 && (
                 <button
                   type="button"
@@ -1664,6 +1816,15 @@ export function DailyCuttingEntryView({
 
               <button
                 type="button"
+                onClick={() => setShowDiagnostics((v) => !v)}
+                className="h-8 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-cyan-200 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Activity className="w-3 h-3" />
+                <span>{showDiagnostics ? 'Hide Diagnostics' : 'Worker Diagnostics'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowSyncLogs((v) => !v)}
                 className="h-8 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-slate-300 hover:text-white cursor-pointer transition-colors"
               >
@@ -1672,58 +1833,105 @@ export function DailyCuttingEntryView({
             </div>
           </div>
 
-          {batchSyncProgress &&
-            (batchSyncProgress.status === 'running' ||
-              batchSyncProgress.status === 'committing' ||
-              (batchSyncProgress.status === 'failed' && batchSyncProgress.canResume)) && (
-              <div
-                className={`rounded-lg border px-3 py-2 space-y-1.5 text-[11px] ${
-                  batchSyncProgress.status === 'failed'
-                    ? 'bg-amber-950/40 border-amber-700/70 text-amber-200'
-                    : 'bg-cyan-950/35 border-cyan-800/60 text-cyan-100'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-semibold">
-                    {batchSyncProgress.status === 'failed'
-                      ? `Batch Sync Paused at Step ${batchSyncProgress.completedSteps + 1} / ${Math.max(1, batchSyncProgress.estimatedTotalSteps)}`
-                      : batchSyncProgress.status === 'committing'
-                        ? 'Validating & Committing Synced Data to D1...'
-                        : `Batch ${Math.min(batchSyncProgress.completedSteps + 1, Math.max(1, batchSyncProgress.estimatedTotalSteps))} / ${Math.max(1, batchSyncProgress.estimatedTotalSteps)} · ${batchSyncProgress.currentSourceLabel || 'Preparing...'}`}
-                  </span>
-                  <span className="font-mono text-[10px] text-slate-300">
-                    {batchSyncProgress.processedSources}/{batchSyncProgress.totalSources} sources ·{' '}
-                    {batchSyncProgress.stagedRowsCount.toLocaleString()} staged rows
-                  </span>
-                </div>
-                <div className="w-full h-1.5 rounded-full bg-slate-900 overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-300 ${
-                      batchSyncProgress.status === 'failed' ? 'bg-amber-500' : 'bg-cyan-400'
-                    }`}
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        Math.max(
-                          6,
-                          Math.round(
-                            (batchSyncProgress.completedSteps /
-                              Math.max(1, batchSyncProgress.estimatedTotalSteps)) *
-                              100
-                          )
-                        )
-                      )}%`,
-                    }}
-                  />
-                </div>
-                {batchSyncProgress.status === 'failed' && batchSyncProgress.errorMessage && (
-                  <div className="text-[11px] text-amber-200">
-                    {batchSyncProgress.errorMessage} Existing valid production data was preserved. Click{' '}
-                    <strong>Resume Failed Batch</strong> to continue from this batch.
-                  </div>
-                )}
+          {showDiagnostics && (
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-2.5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-white flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5 text-cyan-300" />
+                  <span>Worker Sync Diagnostics</span>
+                </span>
+                <span className="text-[10px] font-mono text-amber-200 bg-amber-950/40 border border-amber-800/60 px-2 py-0.5 rounded">
+                  Worker CPU: Measure via Cloudflare Dashboard (unavailable in JS isolate)
+                </span>
               </div>
-            )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+                <div className="bg-slate-900/80 border border-slate-800 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-400">Job ID</div>
+                  <div className="font-mono text-slate-100 truncate" title={batchSyncProgress?.jobId || ''}>
+                    {batchSyncProgress?.jobId || '—'}
+                  </div>
+                </div>
+                <div className="bg-slate-900/80 border border-slate-800 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-400">Factory</div>
+                  <div className="font-mono text-cyan-200">
+                    {batchSyncProgress?.targetFactory || '—'}
+                  </div>
+                </div>
+                <div className="bg-slate-900/80 border border-slate-800 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-400">Phase</div>
+                  <div className="font-mono text-slate-100">
+                    {batchSyncProgress?.phase || '—'}
+                  </div>
+                </div>
+                <div className="bg-slate-900/80 border border-slate-800 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-400">Batch</div>
+                  <div className="font-mono text-slate-100">
+                    {batchSyncProgress
+                      ? `${Math.min(batchSyncProgress.completedSteps, batchSyncProgress.estimatedTotalSteps)} / ${batchSyncProgress.estimatedTotalSteps}`
+                      : '—'}
+                  </div>
+                </div>
+                <div className="bg-slate-900/80 border border-slate-800 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-400">Rows</div>
+                  <div className="font-mono text-emerald-300">
+                    {batchSyncProgress
+                      ? (batchSyncProgress.lastStepRowsProcessed ?? batchSyncProgress.stagedRowsCount).toLocaleString()
+                      : '—'}
+                  </div>
+                </div>
+                <div className="bg-slate-900/80 border border-slate-800 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-400">Wall ms</div>
+                  <div className="font-mono text-slate-100">
+                    {batchSyncProgress?.lastStepWallMs !== undefined
+                      ? `${batchSyncProgress.lastStepWallMs} ms`
+                      : '—'}
+                  </div>
+                </div>
+                <div className="bg-slate-900/80 border border-slate-800 rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-400">D1 ms</div>
+                  <div className="font-mono text-slate-100">
+                    {batchSyncProgress?.lastStepD1Ms !== undefined
+                      ? `${batchSyncProgress.lastStepD1Ms} ms`
+                      : '—'}
+                  </div>
+                </div>
+              </div>
+
+              {batchSyncProgress?.stepDiagnostics && batchSyncProgress.stepDiagnostics.length > 0 && (
+                <div className="max-h-40 overflow-auto border border-slate-800 rounded">
+                  <table className="w-full text-left border-collapse text-[10px]">
+                    <thead className="bg-slate-900 text-slate-400 uppercase sticky top-0">
+                      <tr>
+                        <th className="py-1 px-2">Batch</th>
+                        <th className="py-1 px-2">Phase</th>
+                        <th className="py-1 px-2">Source</th>
+                        <th className="py-1 px-2 text-right">Rows</th>
+                        <th className="py-1 px-2 text-right">Wall ms</th>
+                        <th className="py-1 px-2 text-right">D1 ms</th>
+                        <th className="py-1 px-2">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70 text-slate-200 font-mono">
+                      {batchSyncProgress.stepDiagnostics.slice(-12).map((d, idx) => (
+                        <tr key={`${d.batchNumber}-${d.phase}-${idx}`}>
+                          <td className="py-1 px-2">{d.batchNumber}</td>
+                          <td className="py-1 px-2">{d.phase}</td>
+                          <td className="py-1 px-2 max-w-[140px] truncate">{d.sourceLabel}</td>
+                          <td className="py-1 px-2 text-right">{d.rowsProcessed}</td>
+                          <td className="py-1 px-2 text-right">{d.wallMs}</td>
+                          <td className="py-1 px-2 text-right">{d.d1Ms}</td>
+                          <td className="py-1 px-2 font-sans text-slate-300 truncate max-w-[200px]">
+                            {d.error ? `${d.result}: ${d.error}` : d.result}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-800/70">
             <div className="bg-slate-900/75 border border-emerald-800/50 rounded-lg px-3 py-2 flex items-center justify-between gap-2">

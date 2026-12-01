@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import ExcelJS from 'exceljs';
-import * as XLSX from 'xlsx';
 import {
   ALLOWED_FACTORIES,
   detectFullQtyReleasedFromText,
@@ -712,6 +711,7 @@ export function parseSheetRowsMatrix(params: {
   referenceDateIso: string;
   syncMode: CuttingSheetSyncMode;
   defaultFactory?: FactoryName | null;
+  filterFactory?: FactoryName | null;
   sheetLabel?: string;
   sheetRole?: SheetSyncRole;
   recordIndex?: RecordLookupIndex;
@@ -722,6 +722,7 @@ export function parseSheetRowsMatrix(params: {
     referenceDateIso,
     syncMode,
     defaultFactory,
+    filterFactory = null,
     sheetLabel,
     sheetRole = 'cutting',
   } = params;
@@ -1223,9 +1224,23 @@ export function parseSheetRowsMatrix(params: {
     const normLine = normalizeIdentifierString(rawLine);
     const normStyle = normalizeIdentifierString(rawStyle);
     const normPo = normalizeIdentifierString(rawPo);
-    const factory = normalizeFactoryValue(rawFactory) ?? inferredFactory ?? null;
+    const explicitRowFactory = normalizeFactoryValue(rawFactory);
+    if (filterFactory && explicitRowFactory && explicitRowFactory !== filterFactory) {
+      continue;
+    }
+    const factory = explicitRowFactory ?? inferredFactory ?? filterFactory ?? null;
 
     const extraCodes = extractExtraStyleCodeTokens(`${rawPg} ${rawStyle}`);
+
+    // If scoping a combined sheet to a single factory and the row had no explicit factory column,
+    // skip rows whose PG# clearly belongs only to another factory in Master Plan.
+    if (filterFactory && !explicitRowFactory && !defaultFactory && pgNumber) {
+      const anyPgMatches = recordIndex.byPg.get(pgNumber.toUpperCase()) ?? [];
+      const facPgMatches = recordIndex.byFactoryPg.get(`${filterFactory}::${pgNumber.toUpperCase()}`) ?? [];
+      if (anyPgMatches.length > 0 && facPgMatches.length === 0) {
+        continue;
+      }
+    }
 
     const rawDateCell = colDate !== -1 ? (row[colDate] || '').trim() : '';
     const parsedDate =
@@ -1327,7 +1342,7 @@ export function parseSheetRowsMatrix(params: {
         const prodRowBase = {
           key,
           dateIso: dc.dateIso,
-          factory: (factory ?? '') as FactoryName | '',
+          factory: (filterFactory ?? factory ?? '') as FactoryName | '',
           line: normLine,
           style: normStyle,
           po: normPo,
@@ -1351,7 +1366,7 @@ export function parseSheetRowsMatrix(params: {
         const prodRowBase = {
           key,
           dateIso: rowDateIso,
-          factory: (factory ?? '') as FactoryName | '',
+          factory: (filterFactory ?? factory ?? '') as FactoryName | '',
           line: normLine,
           style: normStyle,
           po: normPo,
@@ -1372,9 +1387,10 @@ export function parseSheetRowsMatrix(params: {
     if (!pgNumber && extraCodes.length === 0) continue;
 
     const lineRawForMatch = rawLine || null;
+    const matchFactoryScope = filterFactory ?? factory;
     const allMatched = findAllMatchingRecordsForPg(
       records,
-      factory,
+      matchFactoryScope,
       pgNumber,
       lineRawForMatch,
       extraCodes,
@@ -1390,7 +1406,7 @@ export function parseSheetRowsMatrix(params: {
       unmatchedCount += 1;
       if (sampleUnmatched.length < 6) {
         sampleUnmatched.push(
-          `${factory ?? 'Any Factory'} · ${pgNumber || extraCodes[0] || rawPg}${lineRawForMatch ? ` (Line ${lineRawForMatch})` : ''}`
+          `${matchFactoryScope ?? 'Any Factory'} · ${pgNumber || extraCodes[0] || rawPg}${lineRawForMatch ? ` (Line ${lineRawForMatch})` : ''}`
         );
       }
       continue;
@@ -1402,7 +1418,7 @@ export function parseSheetRowsMatrix(params: {
     );
     const updateTargets =
       isPgSummarySheet || !lineRawForMatch
-        ? findAllRecordsForPgAcrossLines(records, factory, pgNumber, extraCodes, recordIndex)
+        ? findAllRecordsForPgAcrossLines(records, matchFactoryScope, pgNumber, extraCodes, recordIndex)
         : allMatched;
 
     let grp = groupedByPrimaryId.get(primaryRecord.id);
@@ -1713,6 +1729,7 @@ export function parseOnlineCuttingSheetCsv(params: {
   referenceDateIso: string;
   syncMode: CuttingSheetSyncMode;
   defaultFactory?: FactoryName;
+  filterFactory?: FactoryName | null;
   sheetRole?: SheetSyncRole;
   sheetLabel?: string;
   recordIndex?: RecordLookupIndex;
@@ -1724,6 +1741,7 @@ export function parseOnlineCuttingSheetCsv(params: {
     referenceDateIso: params.referenceDateIso,
     syncMode: params.syncMode,
     defaultFactory: params.defaultFactory ?? null,
+    filterFactory: params.filterFactory ?? null,
     sheetLabel: params.sheetLabel,
     sheetRole: params.sheetRole ?? 'cutting',
     recordIndex: params.recordIndex,
@@ -2654,7 +2672,83 @@ export interface CuttingSheetSourceDescriptor {
   label: string;
   url: string;
   defaultFactory?: FactoryName;
+  filterFactory?: FactoryName;
   sheetRole: SheetSyncRole;
+}
+
+export function collectConfiguredSheetSourcesForFactory(
+  cfg: CuttingSheetSyncConfig,
+  factory: FactoryName
+): CuttingSheetSourceDescriptor[] {
+  const sources: CuttingSheetSourceDescriptor[] = [];
+  const primaryUrl = (cfg.sheetUrl || '').trim();
+  const facCuttingUrl = (cfg.factoryUrls?.[factory] || '').trim();
+  const outputPrimaryUrl = (cfg.outputSheetUrl || '').trim();
+  const facOutputUrl = (cfg.outputFactoryUrls?.[factory] || '').trim();
+  const packingPrimaryUrl = (cfg.packingSheetUrl || '').trim();
+  const facPackingUrl = (cfg.packingFactoryUrls?.[factory] || '').trim();
+
+  if (facCuttingUrl) {
+    sources.push({
+      sourceKey: `cutting:${factory}`,
+      label: factory,
+      url: facCuttingUrl,
+      defaultFactory: factory,
+      filterFactory: factory,
+      sheetRole: 'cutting',
+    });
+  }
+  if (primaryUrl && primaryUrl !== facCuttingUrl) {
+    sources.push({
+      sourceKey: `cutting:combined:${factory}`,
+      label: `${factory} (Main Sheet)`,
+      url: primaryUrl,
+      filterFactory: factory,
+      sheetRole: 'cutting',
+    });
+  }
+
+  if (facOutputUrl) {
+    sources.push({
+      sourceKey: `output:${factory}`,
+      label: `${factory} Output`,
+      url: facOutputUrl,
+      defaultFactory: factory,
+      filterFactory: factory,
+      sheetRole: 'output',
+    });
+  }
+  if (outputPrimaryUrl && outputPrimaryUrl !== facOutputUrl) {
+    sources.push({
+      sourceKey: `output:combined:${factory}`,
+      label: `${factory} (Main Output)`,
+      url: outputPrimaryUrl,
+      filterFactory: factory,
+      sheetRole: 'output',
+    });
+  }
+
+  if (facPackingUrl) {
+    sources.push({
+      sourceKey: `packing:${factory}`,
+      label: `${factory} Packing`,
+      url: facPackingUrl,
+      defaultFactory: factory,
+      filterFactory: factory,
+      sheetRole: 'packing',
+    });
+  }
+  if (packingPrimaryUrl && packingPrimaryUrl !== facPackingUrl) {
+    sources.push({
+      sourceKey: `packing:combined:${factory}`,
+      label: `${factory} (Main Packing)`,
+      url: packingPrimaryUrl,
+      filterFactory: factory,
+      sheetRole: 'packing',
+    });
+  }
+
+  return sources;
 }
 
 export function collectConfiguredSheetSources(
@@ -2745,7 +2839,7 @@ export function collectConfiguredSheetSources(
  */
 export function splitCsvRawRecordSlices(
   rawText: string,
-  maxDataRows = 120
+  maxDataRows = 60
 ): {
   headerPrefix: string;
   chunks: string[];
@@ -2838,7 +2932,7 @@ export function splitCsvRawRecordSlices(
     return { headerPrefix, chunks: [], totalDataRows: 0 };
   }
 
-  const safeBatch = Math.max(25, Math.min(500, maxDataRows));
+  const safeBatch = Math.max(10, Math.min(500, maxDataRows));
   const chunks: string[] = [];
   for (let i = 0; i < dataRanges.length; i += safeBatch) {
     const sliceEndIdx = Math.min(dataRanges.length - 1, i + safeBatch - 1);
@@ -2853,26 +2947,7 @@ export function splitCsvRawRecordSlices(
   };
 }
 
-function extractSheetJsCellString(rawValue: unknown): string {
-  if (rawValue === null || rawValue === undefined) return '';
-  if (rawValue instanceof Date) {
-    const iso = toIsoDate(
-      rawValue.getUTCFullYear(),
-      rawValue.getUTCMonth(),
-      rawValue.getUTCDate()
-    );
-    return iso ?? '';
-  }
-  if (typeof rawValue === 'number') {
-    return Number.isFinite(rawValue) ? String(rawValue) : '';
-  }
-  if (typeof rawValue === 'boolean') {
-    return rawValue ? 'TRUE' : 'FALSE';
-  }
-  return String(rawValue).trim();
-}
-
-export function parseXlsxSheetNamesLightweight(buffer: Uint8Array): string[] {
+export function assertValidXlsxMagicBytes(buffer: Uint8Array): void {
   if (!buffer || buffer.length < 32) {
     throw new Error('Excel workbook payload is empty or truncated.');
   }
@@ -2880,257 +2955,9 @@ export function parseXlsxSheetNamesLightweight(buffer: Uint8Array): string[] {
   const isValidZipPk =
     startsWithPk &&
     ((buffer[2] === 0x03 && buffer[3] === 0x04) || (buffer[2] === 0x05 && buffer[3] === 0x06));
-  if (startsWithPk && !isValidZipPk) {
+  if (!isValidZipPk) {
     throw new Error('Corrupt or invalid XLSX ZIP workbook header.');
   }
-  const wb = XLSX.read(buffer, { type: 'array', bookSheets: true });
-  const names = (wb.SheetNames || []).filter((name) => {
-    const upper = name.trim().toUpperCase();
-    return upper !== 'NOTE' && upper !== 'NOTES';
-  });
-  if (names.length === 0) {
-    throw new Error('Excel workbook contains no readable worksheets.');
-  }
-  return names;
-}
-
-export function parseXlsxSingleSheetSubset(params: {
-  buffer: Uint8Array;
-  sheetNames: string[];
-  records: SyncRecordCompact[];
-  referenceDateIso: string;
-  syncMode: CuttingSheetSyncMode;
-  defaultFactory?: FactoryName | null;
-  sourceLabel?: string;
-  sheetRole?: SheetSyncRole;
-  recordIndex?: RecordLookupIndex;
-}): ParsedSheetResult {
-  const recordIndex = params.recordIndex ?? buildRecordLookupIndex(params.records);
-  const sheetRole = params.sheetRole ?? 'cutting';
-  const wb = XLSX.read(params.buffer, {
-    type: 'array',
-    sheets: params.sheetNames,
-    cellDates: true,
-    cellStyles: false,
-    cellFormula: false,
-    cellHTML: false,
-    cellNF: false,
-    dense: true,
-  });
-
-  const deltas: Array<{
-    parsed: ParsedSheetResult;
-    sheetName: string;
-  }> = [];
-
-  let inferredFactory: FactoryName | null = params.defaultFactory ?? null;
-  if (!inferredFactory && params.sourceLabel) {
-    inferredFactory = detectFactoryHintFromText(params.sourceLabel);
-  }
-
-  for (const name of params.sheetNames) {
-    const ws = wb.Sheets?.[name];
-    if (!ws) continue;
-    const rawAoa = XLSX.utils.sheet_to_json<unknown[]>(ws, {
-      header: 1,
-      raw: true,
-      defval: '',
-    });
-    const matrix: string[][] = [];
-    for (const row of rawAoa) {
-      if (!Array.isArray(row)) continue;
-      const cells: string[] = [];
-      let hasVal = false;
-      const maxC = Math.min(row.length, 45);
-      for (let c = 0; c < maxC; c++) {
-        const s = extractSheetJsCellString(row[c]);
-        if (s) hasVal = true;
-        cells.push(s);
-      }
-      if (hasVal) matrix.push(cells);
-    }
-    if (matrix.length < 2) continue;
-
-    const upperName = name.toUpperCase();
-    const isExplicitPackingTab = /PACK|FINISH/.test(upperName);
-    const isExplicitOutputTab = !isExplicitPackingTab && /\bOUTPUT\b|SEWING|PRODUCTION/.test(upperName);
-    const tabFactory = inferredFactory ?? detectFactoryHintFromText(name);
-    const effectiveRole: SheetSyncRole =
-      sheetRole === 'output' || isExplicitOutputTab
-        ? 'output'
-        : sheetRole === 'packing' || isExplicitPackingTab
-          ? 'packing'
-          : 'cutting';
-
-    // Check for individual PG# tab metadata block (rows 1..10 key/value + daily cutting/output/packing table)
-    const fallbackYear = Number(params.referenceDateIso.slice(0, 4)) || new Date().getFullYear();
-    let pgFromMeta: string | null = null;
-    let lineFromMeta: string | null = null;
-    let styleFromMeta = '';
-    let dailyTargetFromMeta: number | null = null;
-    let outputFromMeta: number | null = null;
-    let packFromMeta: number | null = null;
-    let remarkFromMeta = '';
-    let releasedFromMeta = false;
-    let topDateIso: string | null = null;
-
-    for (let r = 0; r < Math.min(10, matrix.length); r++) {
-      const row = matrix[r];
-      const k = (row[0] || '').trim().toLowerCase();
-      const v = (row[1] || '').trim();
-      if (k === 'pg' || k === 'pg#' || k === 'pg no') pgFromMeta = normalizePgValue(v);
-      else if (k === 'line' || k === 'line no') lineFromMeta = v;
-      else if (k === 'des' || k === 'style') styleFromMeta = v;
-      else if (/per\s*day\s*target|daily\s*target|target\s*\/?\s*day/.test(k)) {
-        const tv = parseNumericCell(v);
-        if (tv) dailyTargetFromMeta = tv;
-      } else if (/^(output|output\s*qty|sewing\s*output|sew\s*output|ttl\s*output|total\s*output)$/.test(k)) {
-        const ov = parseNumericCell(v);
-        if (ov) outputFromMeta = ov;
-      } else if (/^(packing|packed|packing\s*qty|packed\s*qty|ttl\s*pack|total\s*pack)$/.test(k)) {
-        const pv = parseNumericCell(v);
-        if (pv) packFromMeta = pv;
-      } else if (/remark|fo\s*status|release\s*status|summary/.test(k) && v) {
-        remarkFromMeta = remarkFromMeta ? `${remarkFromMeta} · ${v}` : v;
-        if (detectFullQtyReleasedFromText(v)) releasedFromMeta = true;
-      }
-      if (!topDateIso && r < 4) {
-        for (let c = 0; c < Math.min(row.length - 1, 14); c++) {
-          const lbl = (row[c] || '').trim().toLowerCase();
-          if (lbl === 'date' || lbl === 'update date') {
-            const dIso = parseFlexibleSheetDate(row[c + 1] || '', fallbackYear);
-            if (dIso) {
-              topDateIso = dIso;
-              break;
-            }
-          }
-        }
-      }
-    }
-
-    const pgTabNumber = pgFromMeta ?? normalizePgValue(name);
-    if (pgTabNumber && (pgFromMeta || dailyTargetFromMeta !== null || outputFromMeta !== null || packFromMeta !== null)) {
-      const extraCodes = extractExtraStyleCodeTokens(`${name} ${styleFromMeta}`);
-      const allMatched = findAllMatchingRecordsForPg(
-        params.records,
-        tabFactory,
-        pgTabNumber,
-        lineFromMeta,
-        extraCodes,
-        recordIndex
-      );
-      const primaryRecord =
-        allMatched.find((rec) => rec.isManualRunning && rec.orderStatus !== 'Order Closed') ??
-        allMatched.find((rec) => rec.orderStatus !== 'Order Closed') ??
-        allMatched[0] ??
-        null;
-
-      if (primaryRecord) {
-        // Check for a daily table inside the PG tab so daily cutting/output/packing rows flow through parseSheetRowsMatrix
-        const enrichedRows = matrix.map((r, idx) => {
-          if (idx === 0) return r;
-          return r;
-        });
-        let tabDelta: ParsedSheetResult | null = null;
-        try {
-          // Inject PG# + Line columns into tabular sub-table if found so parseSheetRowsMatrix matches every row
-          const subParsed = parseSheetRowsMatrix({
-            rows: enrichedRows.map((r) => [pgTabNumber, lineFromMeta || '', styleFromMeta || '', ...r]),
-            records: params.records,
-            referenceDateIso: params.referenceDateIso,
-            syncMode: params.syncMode,
-            defaultFactory: tabFactory,
-            sheetLabel: name,
-            sheetRole: effectiveRole,
-            recordIndex,
-          });
-          tabDelta = subParsed;
-        } catch {
-          tabDelta = null;
-        }
-        const buckets = tabDelta?.dateBuckets ? [...tabDelta.dateBuckets] : [];
-        if (buckets.length === 0 && (dailyTargetFromMeta || outputFromMeta || packFromMeta || remarkFromMeta || releasedFromMeta)) {
-          const allPgRecs = findAllRecordsForPgAcrossLines(
-            params.records,
-            tabFactory,
-            pgTabNumber,
-            extraCodes,
-            recordIndex
-          );
-          buckets.push({
-            primaryRecordId: primaryRecord.id,
-            factory: primaryRecord.factory,
-            line: primaryRecord.line,
-            pgNumber: primaryRecord.pgNumber,
-            style: primaryRecord.style,
-            allRecordIds: (allPgRecs.length > 0 ? allPgRecs : allMatched).map((x) => x.id),
-            cuttingByDate: [],
-            cuttingCumulative: false,
-            inputByDate: [],
-            inputCumulative: false,
-            outputByDate: outputFromMeta ? [[topDateIso || params.referenceDateIso, outputFromMeta]] : [],
-            outputCumulative: true,
-            packingByDate: packFromMeta ? [[topDateIso || params.referenceDateIso, packFromMeta]] : [],
-            packingCumulative: true,
-            orderQty: null,
-            orderQtyDateIso: '',
-            dailyTargetQty: dailyTargetFromMeta,
-            dailyTargetDateIso: topDateIso || params.referenceDateIso,
-            remarks: remarkFromMeta ? [remarkFromMeta] : [],
-            foFullQtyReleased: releasedFromMeta,
-          });
-        }
-        deltas.push({
-          sheetName: name,
-          parsed: {
-            entries: tabDelta?.entries ?? [],
-            recordUpdates: tabDelta?.recordUpdates ?? [],
-            productionRows: tabDelta?.productionRows ?? [],
-            validationIssues: tabDelta?.validationIssues ?? [],
-            unmappedHeaders: tabDelta?.unmappedHeaders ?? [],
-            matchedRows: Math.max(tabDelta?.matchedRows ?? 0, 1),
-            unmatchedCount: tabDelta?.unmatchedCount ?? 0,
-            sampleUnmatched: tabDelta?.sampleUnmatched ?? [],
-            totalQty: tabDelta?.totalQty ?? 0,
-            detectedLayout: 'pg_tabs_xlsx',
-            dateBuckets: buckets,
-          },
-        });
-        continue;
-      }
-    }
-
-    try {
-      const parsed = parseSheetRowsMatrix({
-        rows: matrix,
-        records: params.records,
-        referenceDateIso: params.referenceDateIso,
-        syncMode: params.syncMode,
-        defaultFactory: tabFactory,
-        sheetLabel: name,
-        sheetRole: effectiveRole,
-        recordIndex,
-      });
-      deltas.push({ parsed, sheetName: name });
-    } catch {
-      // Skip non-production helper tabs cleanly
-    }
-  }
-
-  return aggregateChunkDeltasToParsedResult(
-    deltas.map((d) => ({
-      dateBuckets: d.parsed.dateBuckets ?? [],
-      productionRows: d.parsed.productionRows,
-      validationIssues: d.parsed.validationIssues,
-      unmappedHeaders: d.parsed.unmappedHeaders,
-      matchedRows: d.parsed.matchedRows,
-      unmatchedCount: d.parsed.unmatchedCount,
-      sampleUnmatched: d.parsed.sampleUnmatched,
-      detectedLayout: d.parsed.detectedLayout,
-      sheetRole,
-    })),
-    { referenceDateIso: params.referenceDateIso }
-  );
 }
 
 export interface ChunkedSheetDelta {

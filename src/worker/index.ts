@@ -73,16 +73,19 @@ import {
   updateReminderRecipientD1,
   updateReminderScheduleD1,
   updateSiteConfigD1,
+  upsertFactorySyncScheduleD1,
   verifyAdminPasswordD1,
 } from './d1Store.ts';
 import {
   importCuttingFileBufferWorker,
-  runCuttingSheetSyncWorker,
   runScheduledCuttingSheetCheckWorker,
 } from './workerCuttingSync.ts';
 import {
   cancelSyncJobWorker,
+  getStagedXlsxPartWorker,
   getSyncJobStatusWorker,
+  runStaggeredCronTickWorker,
+  stageClientCsvChunksWorker,
   startSyncJobWorker,
   stepSyncJobWorker,
 } from './workerBatchSync.ts';
@@ -2239,30 +2242,91 @@ async function routeWorkerRequest(
     try {
       let trigger: 'Auto' | 'Manual' = 'Manual';
       let force = true;
+      let targetFactory: FactoryName | undefined;
       const contentType = (request.headers.get('content-type') || '').toLowerCase();
       if (contentType.includes('application/json')) {
         const parsedBody = await readJsonBody(request);
         if (parsedBody.ok && parsedBody.data && typeof parsedBody.data === 'object') {
-          const b = parsedBody.data as { trigger?: string; force?: boolean };
+          const b = parsedBody.data as {
+            trigger?: string;
+            force?: boolean;
+            targetFactory?: string;
+          };
           if (b.trigger === 'Auto') {
             trigger = 'Auto';
             force = typeof b.force === 'boolean' ? b.force : false;
           } else if (typeof b.force === 'boolean') {
             force = b.force;
           }
+          if (
+            typeof b.targetFactory === 'string' &&
+            ALLOWED_FACTORIES.includes(b.targetFactory.trim() as FactoryName)
+          ) {
+            targetFactory = b.targetFactory.trim() as FactoryName;
+          }
         }
       }
-      const result = await runCuttingSheetSyncWorker(env, { trigger, force });
-      return jsonResponse(request, env, {
-        ok: result.ok,
-        updated: result.updated,
-        message: result.message,
-        records: result.records,
-        cuttingEntries: result.cuttingEntries,
-        productionRows: result.productionRows,
-        syncSummary: result.syncSummary,
-        cuttingSheetSync: result.cuttingSheetSync,
-      });
+      if (!targetFactory) {
+        return jsonResponse(
+          request,
+          env,
+          {
+            ok: false,
+            error:
+              'targetFactory is required (ALEX 1, ALEX 3, ALEX 5, or ALEX 12). All-factory combined sync is disabled.',
+          },
+          400
+        );
+      }
+
+      const started = await startSyncJobWorker(env, { targetFactory, trigger, force });
+      if (!started.ok || !started.job) {
+        return jsonResponse(
+          request,
+          env,
+          started,
+          started.statusCode ?? 400
+        );
+      }
+
+      let lastStep = await stepSyncJobWorker(env, { jobId: started.job.jobId });
+      for (let i = 0; i < 40 && !lastStep.done && lastStep.ok; i++) {
+        if (lastStep.job?.phase === 'client_xlsx') {
+          return jsonResponse(
+            request,
+            env,
+            {
+              ok: false,
+              requiresClientXlsxExtract: true,
+              job: lastStep.job,
+              factorySchedules: lastStep.factorySchedules,
+              error:
+                'XLSX source requires browser-assisted extraction via /api/sync-production/start + Admin Sync UI.',
+            },
+            422
+          );
+        }
+        lastStep = await stepSyncJobWorker(env, { jobId: started.job.jobId });
+      }
+
+      return jsonResponse(
+        request,
+        env,
+        {
+          ok: lastStep.ok && lastStep.done,
+          done: lastStep.done,
+          job: lastStep.job,
+          factorySchedules: lastStep.factorySchedules,
+          updated: lastStep.result?.updated ?? false,
+          message: lastStep.result?.message ?? lastStep.error ?? 'Factory sync paused.',
+          records: lastStep.result?.records,
+          cuttingEntries: lastStep.result?.cuttingEntries,
+          productionRows: lastStep.result?.productionRows,
+          syncSummary: lastStep.result?.syncSummary,
+          cuttingSheetSync: lastStep.result?.cuttingSheetSync,
+        },
+        lastStep.ok ? 200 : (lastStep.statusCode ?? 500)
+      );
     } catch (error) {
       console.error('POST /api/cutting-sheet/sync error:', error);
       const safe = toSafeClientErrorWorker(error, 'Failed to sync online cutting sheet.');
@@ -2300,8 +2364,18 @@ async function routeWorkerRequest(
     if (denied) return denied;
     try {
       const jobId = (url.searchParams.get('jobId') || '').trim() || null;
-      const job = await getSyncJobStatusWorker(env, jobId);
-      return jsonResponse(request, env, { ok: true, job }, 200, { 'Cache-Control': 'no-store' });
+      const statusData = await getSyncJobStatusWorker(env, jobId);
+      return jsonResponse(
+        request,
+        env,
+        {
+          ok: true,
+          job: statusData.job,
+          factorySchedules: statusData.factorySchedules,
+        },
+        200,
+        { 'Cache-Control': 'no-store' }
+      );
     } catch (error) {
       console.error('GET /api/sync-production/status error:', error);
       return jsonResponse(
@@ -2329,6 +2403,7 @@ async function routeWorkerRequest(
       let trigger: 'Auto' | 'Manual' = 'Manual';
       let force = true;
       let resumeJobId: string | undefined;
+      let targetFactory: FactoryName | undefined;
       const contentType = (request.headers.get('content-type') || '').toLowerCase();
       if (contentType.includes('application/json')) {
         const parsedBody = await readJsonBody(request);
@@ -2337,6 +2412,7 @@ async function routeWorkerRequest(
             trigger?: string;
             force?: boolean;
             resumeJobId?: string;
+            targetFactory?: string;
           };
           if (b.trigger === 'Auto') {
             trigger = 'Auto';
@@ -2347,9 +2423,38 @@ async function routeWorkerRequest(
           if (typeof b.resumeJobId === 'string' && b.resumeJobId.trim()) {
             resumeJobId = b.resumeJobId.trim();
           }
+          if (typeof b.targetFactory === 'string' && b.targetFactory.trim()) {
+            const candidate = b.targetFactory.trim() as FactoryName;
+            if (!ALLOWED_FACTORIES.includes(candidate)) {
+              return jsonResponse(
+                request,
+                env,
+                { ok: false, error: 'Invalid targetFactory specified.' },
+                400
+              );
+            }
+            targetFactory = candidate;
+          }
         }
       }
-      const started = await startSyncJobWorker(env, { trigger, force, resumeJobId });
+      if (!resumeJobId && !targetFactory) {
+        return jsonResponse(
+          request,
+          env,
+          {
+            ok: false,
+            error: 'Please select a factory (ALEX 1, ALEX 3, ALEX 5, or ALEX 12) to synchronize.',
+          },
+          400
+        );
+      }
+
+      const started = await startSyncJobWorker(env, {
+        targetFactory,
+        trigger,
+        force,
+        resumeJobId,
+      });
       return jsonResponse(
         request,
         env,
@@ -2361,6 +2466,116 @@ async function routeWorkerRequest(
       console.error('POST /api/sync-production/start error:', error);
       const safe = toSafeClientErrorWorker(error, 'Failed to start batch sync job.');
       return jsonResponse(request, env, { ok: false, error: safe }, 500);
+    }
+  }
+
+  if (method === 'GET' && path === '/api/sync-production/xlsx-part') {
+    const denied = await requireAdminWorker(request, env);
+    if (denied) return denied;
+    try {
+      const jobId = (url.searchParams.get('jobId') || '').trim();
+      const sourceIndex = Number(url.searchParams.get('sourceIndex') ?? '-1');
+      const partIndex = Number(url.searchParams.get('partIndex') ?? '-1');
+      if (
+        !jobId ||
+        !Number.isInteger(sourceIndex) ||
+        sourceIndex < 0 ||
+        !Number.isInteger(partIndex) ||
+        partIndex < 0
+      ) {
+        return jsonResponse(
+          request,
+          env,
+          { ok: false, error: 'Invalid jobId, sourceIndex, or partIndex.' },
+          400
+        );
+      }
+      const partRes = await getStagedXlsxPartWorker(env, { jobId, sourceIndex, partIndex });
+      return jsonResponse(
+        request,
+        env,
+        partRes,
+        partRes.statusCode ?? (partRes.ok ? 200 : 404),
+        { 'Cache-Control': 'no-store' }
+      );
+    } catch (error) {
+      console.error('GET /api/sync-production/xlsx-part error:', error);
+      return jsonResponse(
+        request,
+        env,
+        { ok: false, error: toSafeClientErrorWorker(error, 'Failed to fetch staged XLSX part.') },
+        500
+      );
+    }
+  }
+
+  if (method === 'POST' && path === '/api/sync-production/stage-csv-chunk') {
+    const limited = await enforceRateLimit(request, env, {
+      name: 'api-sync-step',
+      windowMs: 5 * 60_000,
+      maxRequests: 300,
+      message: 'Too many sync staging requests in progress. Please wait briefly.',
+    });
+    if (limited) return limited;
+
+    const denied = await requireAdminWorker(request, env);
+    if (denied) return denied;
+
+    try {
+      const parsedBody = await readJsonBody(request);
+      if (!parsedBody.ok || !parsedBody.data || typeof parsedBody.data !== 'object') {
+        return jsonResponse(
+          request,
+          env,
+          { ok: false, error: parsedBody.ok ? 'Missing CSV staging payload.' : parsedBody.error },
+          parsedBody.ok ? 400 : parsedBody.status
+        );
+      }
+      const b = parsedBody.data as {
+        jobId?: string;
+        sourceIndex?: number;
+        chunks?: unknown;
+      };
+      const jobId = typeof b.jobId === 'string' ? b.jobId.trim() : '';
+      const sourceIndex = Number(b.sourceIndex ?? -1);
+      if (
+        !jobId ||
+        !Number.isInteger(sourceIndex) ||
+        sourceIndex < 0 ||
+        !Array.isArray(b.chunks) ||
+        b.chunks.length > 200
+      ) {
+        return jsonResponse(
+          request,
+          env,
+          { ok: false, error: 'Invalid jobId, sourceIndex, or CSV chunks payload.' },
+          400
+        );
+      }
+      const chunks = b.chunks.filter((c): c is string => typeof c === 'string');
+      const staged = await stageClientCsvChunksWorker(env, {
+        jobId,
+        sourceIndex,
+        chunks,
+      });
+      return jsonResponse(
+        request,
+        env,
+        staged,
+        staged.statusCode ?? (staged.ok ? 200 : 400),
+        { 'Cache-Control': 'no-store' }
+      );
+    } catch (error) {
+      console.error('POST /api/sync-production/stage-csv-chunk error:', error);
+      return jsonResponse(
+        request,
+        env,
+        {
+          ok: false,
+          error: toSafeClientErrorWorker(error, 'Failed to stage extracted CSV chunks.'),
+        },
+        500
+      );
     }
   }
 
@@ -2456,42 +2671,96 @@ async function routeWorkerRequest(
     try {
       let trigger: 'Auto' | 'Manual' = 'Manual';
       let force = true;
+      let targetFactory: FactoryName | undefined;
       const contentType = (request.headers.get('content-type') || '').toLowerCase();
       if (contentType.includes('application/json')) {
         const parsedBody = await readJsonBody(request);
         if (parsedBody.ok && parsedBody.data && typeof parsedBody.data === 'object') {
-          const b = parsedBody.data as { trigger?: string; force?: boolean };
+          const b = parsedBody.data as {
+            trigger?: string;
+            force?: boolean;
+            targetFactory?: string;
+          };
           if (b.trigger === 'Auto') {
             trigger = 'Auto';
             force = typeof b.force === 'boolean' ? b.force : false;
           } else if (typeof b.force === 'boolean') {
             force = b.force;
           }
+          if (
+            typeof b.targetFactory === 'string' &&
+            ALLOWED_FACTORIES.includes(b.targetFactory.trim() as FactoryName)
+          ) {
+            targetFactory = b.targetFactory.trim() as FactoryName;
+          }
         }
       }
-      const result = await runCuttingSheetSyncWorker(env, { trigger, force });
-      const summary = result.syncSummary;
-      return jsonResponse(request, env, {
-        ok: result.ok,
-        updated: result.updated,
-        message: result.message,
-        syncSummary: summary,
-        counts: summary
-          ? {
-              totalRows: summary.totalRows,
-              cuttingRows: summary.cuttingRowCount,
-              outputRows: summary.outputRowCount,
-              packingRows: summary.packingRowCount,
-              totalCuttingQty: summary.totalCuttingQty,
-              totalOutputQty: summary.totalOutputQty,
-              totalPackingQty: summary.totalPackingQty,
-            }
-          : undefined,
-        productionRows: result.productionRows,
-        records: result.records,
-        cuttingEntries: result.cuttingEntries,
-        cuttingSheetSync: result.cuttingSheetSync,
-      });
+      if (!targetFactory) {
+        return jsonResponse(
+          request,
+          env,
+          {
+            ok: false,
+            error:
+              'targetFactory is required (ALEX 1, ALEX 3, ALEX 5, or ALEX 12). Combined 4-factory sync is disabled.',
+          },
+          400
+        );
+      }
+
+      const started = await startSyncJobWorker(env, { targetFactory, trigger, force });
+      if (!started.ok || !started.job) {
+        return jsonResponse(request, env, started, started.statusCode ?? 400);
+      }
+      let lastStep = await stepSyncJobWorker(env, { jobId: started.job.jobId });
+      for (let i = 0; i < 40 && !lastStep.done && lastStep.ok; i++) {
+        if (lastStep.job?.phase === 'client_xlsx') {
+          return jsonResponse(
+            request,
+            env,
+            {
+              ok: false,
+              requiresClientXlsxExtract: true,
+              job: lastStep.job,
+              factorySchedules: lastStep.factorySchedules,
+              error:
+                'XLSX source requires browser-assisted extraction via /api/sync-production/start + Admin Sync UI.',
+            },
+            422
+          );
+        }
+        lastStep = await stepSyncJobWorker(env, { jobId: started.job.jobId });
+      }
+      const summary = lastStep.result?.syncSummary;
+      return jsonResponse(
+        request,
+        env,
+        {
+          ok: lastStep.ok && lastStep.done,
+          done: lastStep.done,
+          updated: lastStep.result?.updated ?? false,
+          message: lastStep.result?.message ?? lastStep.error ?? 'Factory sync paused.',
+          job: lastStep.job,
+          factorySchedules: lastStep.factorySchedules,
+          syncSummary: summary,
+          counts: summary
+            ? {
+                totalRows: summary.totalRows,
+                cuttingRows: summary.cuttingRowCount,
+                outputRows: summary.outputRowCount,
+                packingRows: summary.packingRowCount,
+                totalCuttingQty: summary.totalCuttingQty,
+                totalOutputQty: summary.totalOutputQty,
+                totalPackingQty: summary.totalPackingQty,
+              }
+            : undefined,
+          productionRows: lastStep.result?.productionRows,
+          records: lastStep.result?.records,
+          cuttingEntries: lastStep.result?.cuttingEntries,
+          cuttingSheetSync: lastStep.result?.cuttingSheetSync,
+        },
+        lastStep.ok ? 200 : (lastStep.statusCode ?? 500)
+      );
     } catch (error) {
       console.error('POST /api/sync-production error:', error);
       const safe = toSafeClientErrorWorker(error, 'Failed to sync production sheet data.');
@@ -2544,12 +2813,37 @@ async function routeWorkerRequest(
     }
 
     try {
-      const result = await runCuttingSheetSyncWorker(env, { trigger: 'Auto', force: true });
+      let requestedFactory: FactoryName | null = null;
+      const contentType = (request.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        const parsedBody = await readJsonBody(request);
+        if (parsedBody.ok && parsedBody.data && typeof parsedBody.data === 'object') {
+          const candidate = String(
+            (parsedBody.data as { targetFactory?: string }).targetFactory || ''
+          ).trim() as FactoryName;
+          if (ALLOWED_FACTORIES.includes(candidate)) {
+            requestedFactory = candidate;
+          }
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const factoriesToQueue = requestedFactory ? [requestedFactory] : ALLOWED_FACTORIES;
+      for (const fac of factoriesToQueue) {
+        await upsertFactorySyncScheduleD1(env, fac, {
+          queued: true,
+          nextScheduledAtIso: nowIso,
+        });
+      }
+      const tick = await runStaggeredCronTickWorker(env);
       return jsonResponse(request, env, {
-        ok: result.ok,
-        updated: result.updated,
-        message: result.message,
-        syncSummary: result.syncSummary,
+        ok: true,
+        queued: true,
+        queuedFactories: factoriesToQueue,
+        dispatched: tick,
+        message: requestedFactory
+          ? `Queued ${requestedFactory} for staggered sync.`
+          : 'Queued factories on 10-minute staggered schedule.',
       });
     } catch (error) {
       console.error('POST /api/webhook/sheet-updated error:', error);

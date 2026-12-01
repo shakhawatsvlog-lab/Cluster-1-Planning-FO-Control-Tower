@@ -45,9 +45,11 @@ import type {
   CuttingSheetLinkRole,
   CuttingSheetLinkScope,
   CuttingSheetSyncConfig,
+  FactorySyncScheduleState,
   NormalizedProductionRow,
   SyncJobProgressSnapshot,
 } from './shared/cuttingSheetTypes.ts';
+import { extractXlsxBufferToCsvBatches } from './lib/clientXlsxExtractor.ts';
 import { Sidebar } from './components/Sidebar.tsx';
 import type { NavTab } from './components/Sidebar.tsx';
 import { FilterToolbar, isRecordInDateRange } from './components/FilterToolbar.tsx';
@@ -254,6 +256,9 @@ export default function App() {
   });
   const dateRangeActive = Boolean(dateRangeFilter.fromIso || dateRangeFilter.toIso);
   const [batchSyncProgress, setBatchSyncProgress] = useState<SyncJobProgressSnapshot | null>(null);
+  const [factorySchedules, setFactorySchedules] = useState<
+    Partial<Record<FactoryName, FactorySyncScheduleState>>
+  >({});
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [shehreenOpen, setShehreenOpen] = useState(false);
   const [appLinkModalOpen, setAppLinkModalOpen] = useState(false);
@@ -276,6 +281,19 @@ export default function App() {
     const clean = token && token.trim() ? token.trim() : null;
     adminTokenRef.current = clean;
     writeStoredAdminToken(clean);
+  }, []);
+
+  const applyFactorySchedulesList = useCallback((list?: FactorySyncScheduleState[] | null) => {
+    if (!Array.isArray(list)) return;
+    setFactorySchedules((prev) => {
+      const next = { ...prev };
+      for (const item of list) {
+        if (item && ALLOWED_FACTORIES.includes(item.factory)) {
+          next[item.factory] = item;
+        }
+      }
+      return next;
+    });
   }, []);
 
   const buildHeaders = useCallback((includeJson = true): Record<string, string> => {
@@ -573,12 +591,15 @@ export default function App() {
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
           job?: SyncJobProgressSnapshot | null;
+          factorySchedules?: FactorySyncScheduleState[];
         } | null;
-        if (!active || !data?.job) return;
+        if (!active || !data) return;
+        applyFactorySchedulesList(data.factorySchedules);
         if (
-          data.job.status === 'running' ||
-          data.job.status === 'committing' ||
-          (data.job.status === 'failed' && data.job.canResume)
+          data.job &&
+          (data.job.status === 'running' ||
+            data.job.status === 'committing' ||
+            (data.job.status === 'failed' && data.job.canResume))
         ) {
           setBatchSyncProgress((prev) => prev ?? data.job ?? null);
         }
@@ -1816,6 +1837,42 @@ export default function App() {
     }
   };
 
+  const refreshFactorySyncStatus = useCallback(async () => {
+    if (isBrowserOffline()) return;
+    try {
+      const res = await fetch(apiUrl('/api/sync-production/status'), {
+        credentials: 'include',
+        cache: 'no-store',
+        headers: buildHeaders(false),
+      });
+      if (!res.ok) return;
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        job?: SyncJobProgressSnapshot | null;
+        factorySchedules?: FactorySyncScheduleState[];
+      } | null;
+      if (!data) return;
+      applyFactorySchedulesList(data.factorySchedules);
+      if (data.job) {
+        setBatchSyncProgress((prev) => {
+          if (!prev || prev.jobId === data.job?.jobId || data.job?.status === 'running' || data.job?.status === 'committing') {
+            return data.job ?? prev;
+          }
+          return prev;
+        });
+      }
+    } catch {
+      // Ignore non-blocking status refresh errors
+    }
+  }, [applyFactorySchedulesList, buildHeaders]);
+
+  useEffect(() => {
+    if (portalRoute !== 'control_tower' || !adminUnlocked || activeTab !== 'cutting_entry') {
+      return;
+    }
+    void refreshFactorySyncStatus();
+  }, [portalRoute, adminUnlocked, activeTab, refreshFactorySyncStatus]);
+
   // Online Cutting Sheet Sync Handlers
   const handleSaveCuttingSheetConfig = async (
     patch: Partial<
@@ -1856,6 +1913,7 @@ export default function App() {
         };
       }
       setCuttingSheetSync(data.cuttingSheetSync);
+      void refreshFactorySyncStatus();
       return { ok: true };
     } catch {
       return {
@@ -1892,6 +1950,7 @@ export default function App() {
         };
       }
       setCuttingSheetSync(data.cuttingSheetSync);
+      void refreshFactorySyncStatus();
       return { ok: true };
     } catch {
       return {
@@ -1913,7 +1972,9 @@ export default function App() {
       const data = (await res.json().catch(() => null)) as {
         ok?: boolean;
         job?: SyncJobProgressSnapshot;
+        factorySchedules?: FactorySyncScheduleState[];
       } | null;
+      applyFactorySchedulesList(data?.factorySchedules);
       if (data?.job) {
         setBatchSyncProgress(data.job);
       } else if (res.ok) {
@@ -1925,6 +1986,7 @@ export default function App() {
   };
 
   const handleTriggerCuttingSheetSync = async (options?: {
+    targetFactory?: FactoryName;
     trigger?: 'Auto' | 'Manual';
     force?: boolean;
     resumeJobId?: string;
@@ -1937,9 +1999,17 @@ export default function App() {
       promptAdminSignIn('Admin sign-in is required to run an online sheet sync.');
       return { ok: false, message: 'Admin sign-in required.' };
     }
+    const targetFactory = options?.targetFactory;
     const trigger = options?.trigger ?? 'Manual';
     const force = options?.force ?? trigger === 'Manual';
     const resumeJobId = options?.resumeJobId;
+
+    if (!resumeJobId && !targetFactory) {
+      return {
+        ok: false,
+        message: 'Select a specific factory (ALEX 1, ALEX 3, ALEX 5, or ALEX 12) to synchronize.',
+      };
+    }
 
     try {
       const startRes = await fetch(apiUrl('/api/sync-production/start'), {
@@ -1947,15 +2017,18 @@ export default function App() {
         credentials: 'include',
         cache: 'no-store',
         headers: buildHeaders(true),
-        body: JSON.stringify({ trigger, force, resumeJobId }),
+        body: JSON.stringify({ targetFactory, trigger, force, resumeJobId }),
       });
       const startData = (await startRes.json()) as {
         ok?: boolean;
         resumed?: boolean;
         activeConflict?: boolean;
         job?: SyncJobProgressSnapshot;
+        factorySchedules?: FactorySyncScheduleState[];
         error?: string;
       };
+
+      applyFactorySchedulesList(startData.factorySchedules);
 
       if (!startRes.ok || !startData.ok || !startData.job) {
         if (startData.job) setBatchSyncProgress(startData.job);
@@ -1963,7 +2036,7 @@ export default function App() {
           ok: false,
           message:
             startData.error ||
-            'Could not start online sheet sync job. Existing production data remains safe.',
+            'Could not start factory sheet sync job. Existing production data remains safe.',
         };
       }
 
@@ -1973,6 +2046,103 @@ export default function App() {
       let busyRetries = 0;
 
       for (let guard = 0; guard < 250; guard++) {
+        // Browser-assisted XLSX extraction when Worker signals phase === 'client_xlsx'
+        if (currentJob.status === 'running' && currentJob.phase === 'client_xlsx') {
+          const sourceIndex =
+            currentJob.clientXlsxSourceIndex ?? currentJob.currentSourceIndex ?? 0;
+          const partsCount = Math.max(1, currentJob.clientXlsxPartsCount ?? 1);
+          const b64Parts: string[] = [];
+
+          for (let partIndex = 0; partIndex < partsCount; partIndex++) {
+            const partRes = await fetch(
+              apiUrl(
+                `/api/sync-production/xlsx-part?jobId=${encodeURIComponent(
+                  currentJob.jobId
+                )}&sourceIndex=${sourceIndex}&partIndex=${partIndex}`
+              ),
+              {
+                credentials: 'include',
+                cache: 'no-store',
+                headers: buildHeaders(false),
+              }
+            );
+            const partData = (await partRes.json().catch(() => null)) as {
+              ok?: boolean;
+              payload?: string;
+              error?: string;
+            } | null;
+            if (!partRes.ok || !partData?.ok || typeof partData.payload !== 'string') {
+              return {
+                ok: false,
+                message:
+                  partData?.error ||
+                  `Failed to download XLSX payload part for ${currentJob.targetFactory}. Existing data preserved.`,
+              };
+            }
+            b64Parts.push(partData.payload);
+          }
+
+          const combinedB64 = b64Parts.join('');
+          const binaryStr = window.atob(combinedB64);
+          const bytes = new Uint8Array(binaryStr.length);
+          for (let idx = 0; idx < binaryStr.length; idx++) {
+            bytes[idx] = binaryStr.charCodeAt(idx);
+          }
+
+          let extractedChunks: string[] = [];
+          try {
+            const extracted = extractXlsxBufferToCsvBatches(bytes, {
+              maxDataRowsPerChunk: 60,
+              sourceLabel: currentJob.clientXlsxSourceLabel || currentJob.currentSourceLabel,
+              defaultFactory: currentJob.targetFactory,
+              referenceDateIso: referenceDateIsoRef.current,
+            });
+            extractedChunks = extracted.chunks;
+          } catch (extractErr) {
+            await handleCancelBatchSync(currentJob.jobId);
+            return {
+              ok: false,
+              message:
+                extractErr instanceof Error
+                  ? `${extractErr.message} Existing ${currentJob.targetFactory} data preserved.`
+                  : `Could not extract XLSX tabs for ${currentJob.targetFactory}. Existing data preserved.`,
+            };
+          }
+
+          const stageRes = await fetch(apiUrl('/api/sync-production/stage-csv-chunk'), {
+            method: 'POST',
+            credentials: 'include',
+            cache: 'no-store',
+            headers: buildHeaders(true),
+            body: JSON.stringify({
+              jobId: currentJob.jobId,
+              sourceIndex,
+              chunks: extractedChunks,
+            }),
+          });
+          const stageData = (await stageRes.json().catch(() => null)) as {
+            ok?: boolean;
+            job?: SyncJobProgressSnapshot;
+            factorySchedules?: FactorySyncScheduleState[];
+            error?: string;
+          } | null;
+          applyFactorySchedulesList(stageData?.factorySchedules);
+          if (stageData?.job) {
+            currentJob = stageData.job;
+            setBatchSyncProgress(currentJob);
+          }
+          if (!stageRes.ok || !stageData?.ok) {
+            return {
+              ok: false,
+              message:
+                stageData?.error ||
+                `Failed to stage extracted CSV batches for ${currentJob.targetFactory}.`,
+            };
+          }
+          firstStep = false;
+          continue;
+        }
+
         const stepRes = await fetch(apiUrl('/api/sync-production/step'), {
           method: 'POST',
           credentials: 'include',
@@ -1992,6 +2162,7 @@ export default function App() {
           canResume?: boolean;
           error?: string;
           job?: SyncJobProgressSnapshot;
+          factorySchedules?: FactorySyncScheduleState[];
           result?: {
             updated?: boolean;
             message?: string;
@@ -2002,6 +2173,7 @@ export default function App() {
           };
         } | null;
 
+        applyFactorySchedulesList(stepData?.factorySchedules);
         if (stepData?.job) {
           currentJob = stepData.job;
           setBatchSyncProgress(currentJob);
@@ -2019,7 +2191,7 @@ export default function App() {
             ok: false,
             message:
               stepData?.error ||
-              'Sheet sync paused on a failed batch. Existing production data is preserved — click Resume Failed Batch to continue.',
+              `${currentJob.targetFactory} sync paused on a failed batch. Existing production data is preserved — click Resume Failed Batch to continue.`,
           };
         }
 
@@ -2058,7 +2230,7 @@ export default function App() {
           return {
             ok: true,
             updated: Boolean(finalResult?.updated),
-            message: finalResult?.message || 'Sheet sync finished.',
+            message: finalResult?.message || `${currentJob.targetFactory} sync finished.`,
           };
         }
       }
@@ -2071,7 +2243,7 @@ export default function App() {
       return {
         ok: false,
         message:
-          'Network error while running sheet sync batch. Existing D1 data is safe — retry or resume.',
+          'Network error while running factory sync batch. Existing D1 data is safe — retry or resume.',
       };
     }
   };
@@ -2965,6 +3137,7 @@ export default function App() {
                   onRemoveCuttingSheetLink={handleRemoveCuttingSheetLink}
                   onSyncCuttingSheetNow={handleTriggerCuttingSheetSync}
                   batchSyncProgress={batchSyncProgress}
+                  factorySchedules={factorySchedules}
                   onCancelBatchSync={handleCancelBatchSync}
                   onUploadCuttingFile={handleUploadCuttingFile}
                   onAddCuttingEntry={handleAddCuttingEntry}
