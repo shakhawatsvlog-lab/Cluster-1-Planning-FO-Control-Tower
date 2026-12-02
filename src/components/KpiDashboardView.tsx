@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowRight,
@@ -12,6 +12,7 @@ import {
   FileSpreadsheet,
   Mail,
   RotateCcw,
+  Search,
   Send,
   SlidersHorizontal,
   Trash2,
@@ -43,8 +44,9 @@ import type { DateRangeFilterValue } from './FilterToolbar.tsx';
 import { apiUrl } from '../lib/apiBase.ts';
 import { buildAdminHeaders } from '../lib/adminSession.ts';
 
-type DashboardTabMode = 'recent_fo' | 'set_running' | 'all_running';
+type DashboardTabMode = 'recent_fo' | 'all_upcoming' | 'set_running' | 'all_running';
 type PgFoFilterMode = 'recent' | 'all' | 'released';
+type UpcomingStageFilter = 'all' | 'next_up' | 'queued';
 
 interface KpiDashboardViewProps {
   meta?: MasterPlanMeta | null;
@@ -189,6 +191,8 @@ export function KpiDashboardView({
 }: KpiDashboardViewProps) {
   const [tabMode, setTabMode] = useState<DashboardTabMode>('recent_fo');
   const [pgFilterMode, setPgFilterMode] = useState<PgFoFilterMode>('recent');
+  const [upcomingStageFilter, setUpcomingStageFilter] = useState<UpcomingStageFilter>('all');
+  const [upcomingSearch, setUpcomingSearch] = useState('');
   const [foOffsetDraft, setFoOffsetDraft] = useState<string>(String(upcomingFoOffsetDays));
   const [inputOffsetDraft, setInputOffsetDraft] = useState<string>(String(inputStartOffsetDays));
   const [savingRules, setSavingRules] = useState(false);
@@ -328,6 +332,48 @@ export function KpiDashboardView({
     });
   }, [scopedShortcuts, hideSavedInTopTable]);
 
+  // All Upcoming Styles (Upcoming (Next) + Queued) across factories for the Factory-Wise Upcoming view
+  const allUpcomingBaseRecords = useMemo(() => {
+    return allRecords.filter((rec) => {
+      if (rec.orderStatus === 'Order Closed' || rec.isFinished) return false;
+      if (rec.styleClassification === 'Open Capacity') return false;
+      if (rec.lifecycleStage === 'Running') return false;
+      if (dateMatchedIdSet && !dateMatchedIdSet.has(rec.id)) return false;
+      return true;
+    });
+  }, [allRecords, dateMatchedIdSet]);
+
+  const upcomingFactoryCounts = useMemo(() => {
+    const counts: Record<FactoryName, number> = {
+      'ALEX 1': 0,
+      'ALEX 3': 0,
+      'ALEX 5': 0,
+      'ALEX 12': 0,
+    };
+    for (const rec of allUpcomingBaseRecords) {
+      counts[rec.factory] = (counts[rec.factory] ?? 0) + 1;
+    }
+    return counts;
+  }, [allUpcomingBaseRecords]);
+
+  const scopedUpcomingBaseRecords = useMemo(() => {
+    return allUpcomingBaseRecords.filter((rec) => {
+      if (selectedFactory !== 'ALL' && rec.factory !== selectedFactory) return false;
+      if (selectedLine !== 'ALL' && rec.line !== selectedLine) return false;
+      return true;
+    });
+  }, [allUpcomingBaseRecords, selectedFactory, selectedLine]);
+
+  const scopedUpcomingStageCounts = useMemo(() => {
+    let nextUp = 0;
+    let queued = 0;
+    for (const rec of scopedUpcomingBaseRecords) {
+      if (rec.lifecycleStage === 'Upcoming (Next)') nextUp += 1;
+      else queued += 1;
+    }
+    return { total: scopedUpcomingBaseRecords.length, nextUp, queued };
+  }, [scopedUpcomingBaseRecords]);
+
   // Group open slots by factory::line for the fast "Set Running Styles" tab
   const lineSlotOptionsMap = useMemo(() => {
     const map = new Map<string, EvaluatedPlanningRecord[]>();
@@ -393,6 +439,129 @@ export function KpiDashboardView({
     }
     return map;
   }, [shortcutSummaries]);
+
+  const displayedUpcomingRows = useMemo(() => {
+    const q = upcomingSearch.trim().toLowerCase();
+    const factoryRank = new Map<FactoryName, number>(
+      ALLOWED_FACTORIES.map((f, idx) => [f, idx])
+    );
+
+    const filtered = scopedUpcomingBaseRecords.filter((rec) => {
+      if (upcomingStageFilter === 'next_up' && rec.lifecycleStage !== 'Upcoming (Next)') {
+        return false;
+      }
+      if (upcomingStageFilter === 'queued' && rec.lifecycleStage !== 'Queued') {
+        return false;
+      }
+      if (q) {
+        const hay = `${rec.factory} ${rec.line} ${rec.pgNumber} ${rec.style} ${rec.foStatus} ${rec.sheetRemark || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    return filtered
+      .map((rec) => {
+        const sc = shortcutByLineKey.get(`${rec.factory}::${rec.line}`) ?? null;
+        const isLineNextUp = sc?.upcomingRecord?.id === rec.id;
+        const runningRec = sc?.runningRecord ?? null;
+        const outputStartIso = isLineNextUp
+          ? sc?.newStyleOutputStartIso ?? null
+          : rec.endDateIso
+            ? addDaysIso(rec.endDateIso, 1)
+            : null;
+        const daysToOutputStart = diffDaysIso(outputStartIso, referenceDateIso);
+        const inputStartIso = isLineNextUp
+          ? sc?.newStyleInputStartIso ?? null
+          : rec.endDateIso
+            ? addDaysIso(rec.endDateIso, -inputStartOffsetDays)
+            : null;
+        const daysToInputStart = diffDaysIso(inputStartIso, referenceDateIso);
+        const foDateNeededIso = isLineNextUp
+          ? sc?.upcomingFoTriggerIso ?? null
+          : inputStartIso
+            ? addDaysIso(inputStartIso, -upcomingFoOffsetDays)
+            : rec.triggerDateIso;
+        const daysToFo = diffDaysIso(foDateNeededIso, referenceDateIso);
+        const issueQty = getEffectiveIssueQty(rec);
+
+        return {
+          rec,
+          runningRec,
+          isLineNextUp,
+          outputStartIso,
+          daysToOutputStart,
+          inputStartIso,
+          daysToInputStart,
+          foDateNeededIso,
+          daysToFo,
+          issueQty,
+        };
+      })
+      .sort((a, b) => {
+        const fDiff =
+          (factoryRank.get(a.rec.factory) ?? 99) - (factoryRank.get(b.rec.factory) ?? 99);
+        if (fDiff !== 0) return fDiff;
+        const lineDiff = a.rec.line.localeCompare(b.rec.line, undefined, { numeric: true });
+        if (lineDiff !== 0) return lineDiff;
+        return a.rec.slot - b.rec.slot;
+      });
+  }, [
+    scopedUpcomingBaseRecords,
+    upcomingStageFilter,
+    upcomingSearch,
+    shortcutByLineKey,
+    referenceDateIso,
+    inputStartOffsetDays,
+    upcomingFoOffsetDays,
+  ]);
+
+  const upcomingFactoryGroups = useMemo(() => {
+    const byFac = new Map<FactoryName, typeof displayedUpcomingRows>();
+    for (const row of displayedUpcomingRows) {
+      const list = byFac.get(row.rec.factory) ?? [];
+      list.push(row);
+      byFac.set(row.rec.factory, list);
+    }
+
+    return ALLOWED_FACTORIES.filter((f) => byFac.has(f)).map((factory) => {
+      const rows = byFac.get(factory)!;
+      const nextUpCount = rows.filter((r) => r.isLineNextUp).length;
+      const queuedCount = rows.length - nextUpCount;
+      const pgMap = new Map<string, { order: number; issue: number }>();
+      for (const r of rows) {
+        const pgKey =
+          r.rec.pgNumber && r.rec.pgNumber !== '—'
+            ? r.rec.pgNumber.toUpperCase()
+            : r.rec.id;
+        const ord = r.rec.plannedQty ?? 0;
+        const iss = r.issueQty ?? ord;
+        const prev = pgMap.get(pgKey);
+        if (!prev) {
+          pgMap.set(pgKey, { order: ord, issue: iss });
+        } else {
+          prev.order = Math.max(prev.order, ord);
+          prev.issue = Math.max(prev.issue, iss);
+        }
+      }
+      let totalOrderQty = 0;
+      let totalIssueQty = 0;
+      for (const v of pgMap.values()) {
+        totalOrderQty += v.order;
+        totalIssueQty += v.issue;
+      }
+
+      return {
+        factory,
+        rows,
+        nextUpCount,
+        queuedCount,
+        uniquePgCount: pgMap.size,
+        totalOrderQty,
+        totalIssueQty,
+      };
+    });
+  }, [displayedUpcomingRows]);
 
   const allSavedRecords = useMemo(() => {
     return allRecords.filter((r) => Boolean(r.upcomingFoSelected));
@@ -573,6 +742,10 @@ export function KpiDashboardView({
       for (const item of displayedPgRows) {
         for (const id of item.recordIds) ids.add(id);
       }
+    } else if (tabMode === 'all_upcoming') {
+      for (const row of displayedUpcomingRows) {
+        ids.add(row.rec.id);
+      }
     } else if (tabMode === 'all_running') {
       for (const s of allRunningRows) {
         const targetId = s.upcomingRecord?.id ?? s.runningRecord?.id ?? null;
@@ -580,16 +753,18 @@ export function KpiDashboardView({
       }
     }
     return Array.from(ids);
-  }, [tabMode, displayedPgRows, allRunningRows]);
+  }, [tabMode, displayedPgRows, displayedUpcomingRows, allRunningRows]);
 
   const allVisibleTicked =
     visibleTargetIds.length > 0 &&
     (tabMode === 'recent_fo'
       ? displayedPgRows.every((item) => item.allSelected)
-      : allRunningRows.every((s) => {
-          const target = s.upcomingRecord ?? s.runningRecord;
-          return target ? Boolean(target.upcomingFoSelected) : true;
-        }));
+      : tabMode === 'all_upcoming'
+        ? displayedUpcomingRows.every((row) => Boolean(row.rec.upcomingFoSelected))
+        : allRunningRows.every((s) => {
+            const target = s.upcomingRecord ?? s.runningRecord;
+            return target ? Boolean(target.upcomingFoSelected) : true;
+          }));
 
   const scrollToSavedBox = () => {
     document
@@ -740,7 +915,9 @@ export function KpiDashboardView({
   const pendingTopCount =
     tabMode === 'recent_fo'
       ? scopedPgItems.filter((p) => !p.allSelected).length
-      : allRunningRows.length;
+      : tabMode === 'all_upcoming'
+        ? displayedUpcomingRows.length
+        : allRunningRows.length;
 
   return (
     <div className="space-y-6">
@@ -1028,6 +1205,8 @@ export function KpiDashboardView({
             <h3 className="font-display text-sm sm:text-base font-bold text-slate-900">
               {tabMode === 'recent_fo' &&
                 `Recent PG-Wise FO Checklist (${pgRecentNeededCount} Recent Need · ${pgLaterCount} Later Step-by-Step · ${pgReleasedCount} Released)`}
+              {tabMode === 'all_upcoming' &&
+                `${selectedFactory === 'ALL' ? 'All Upcoming Styles — Factory-Wise' : `${selectedFactory} — All Upcoming Styles`} (${scopedUpcomingStageCounts.total} Total · ${scopedUpcomingStageCounts.nextUp} Next Up · ${scopedUpcomingStageCounts.queued} Queued)`}
               {tabMode === 'set_running' &&
                 `Manual Running Style Selector (${scopedShortcuts.length} Lines)`}
               {tabMode === 'all_running' &&
@@ -1036,6 +1215,8 @@ export function KpiDashboardView({
             <p className="text-xs text-slate-500 mt-0.5">
               {tabMode === 'recent_fo' &&
                 'Shows ONLY the immediate Running & Next Upcoming styles needing FO right now / within 15D (step by step — remaining queued styles appear automatically after Running finishes).'}
+              {tabMode === 'all_upcoming' &&
+                'Shows ALL upcoming & queued styles organized factory-wise across ALEX 1, ALEX 3, ALEX 5, and ALEX 12. Click any factory below to filter or tick Save to collect in Saved Box.'}
               {tabMode === 'set_running' &&
                 'Choose the active Running Style for each line manually — the system automatically picks the immediate next style and calculates Output & FO dates.'}
               {tabMode === 'all_running' &&
@@ -1071,27 +1252,29 @@ export function KpiDashboardView({
 
             {tabMode !== 'set_running' && allSavedRecords.length > 0 && (
               <>
-                <button
-                  type="button"
-                  onClick={() => setHideSavedInTopTable((prev) => !prev)}
-                  className={`h-8 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    !hideSavedInTopTable
-                      ? 'bg-cyan-50 border-cyan-300 text-cyan-900'
-                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                  title="Toggle showing items already ticked & moved to the bottom box"
-                >
-                  {hideSavedInTopTable ? (
-                    <Eye className="w-3.5 h-3.5" />
-                  ) : (
-                    <EyeOff className="w-3.5 h-3.5" />
-                  )}
-                  <span>
-                    {hideSavedInTopTable
-                      ? `Show Saved (${allSavedRecords.length})`
-                      : 'Move Saved Below'}
-                  </span>
-                </button>
+                {(tabMode === 'recent_fo' || tabMode === 'all_running') && (
+                  <button
+                    type="button"
+                    onClick={() => setHideSavedInTopTable((prev) => !prev)}
+                    className={`h-8 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      !hideSavedInTopTable
+                        ? 'bg-cyan-50 border-cyan-300 text-cyan-900'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    }`}
+                    title="Toggle showing items already ticked & moved to the bottom box"
+                  >
+                    {hideSavedInTopTable ? (
+                      <Eye className="w-3.5 h-3.5" />
+                    ) : (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {hideSavedInTopTable
+                        ? `Show Saved (${allSavedRecords.length})`
+                        : 'Move Saved Below'}
+                    </span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1126,6 +1309,10 @@ export function KpiDashboardView({
                 {
                   id: 'recent_fo' as const,
                   label: `PG FO Checklist (${scopedPgItems.length})`,
+                },
+                {
+                  id: 'all_upcoming' as const,
+                  label: `All Upcoming (${scopedUpcomingBaseRecords.length})`,
                 },
                 {
                   id: 'set_running' as const,
@@ -1565,6 +1752,407 @@ export function KpiDashboardView({
                 )}
               </tbody>
             </table>
+          </div>
+        ) : tabMode === 'all_upcoming' ? (
+          <div>
+            {/* Factory-Wise Selector & Stage Filter Bar */}
+            <div className="px-4 sm:px-5 py-3 border-b border-slate-200/80 bg-slate-50/75 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onSelectFactory('ALL')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap border ${
+                    selectedFactory === 'ALL'
+                      ? 'bg-[#0a1633] text-white border-[#0a1633] shadow-xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:border-cyan-400 hover:text-slate-900'
+                  }`}
+                >
+                  All Factories ({allUpcomingBaseRecords.length})
+                </button>
+                {ALLOWED_FACTORIES.map((factory) => {
+                  const active = selectedFactory === factory;
+                  const cnt = upcomingFactoryCounts[factory] ?? 0;
+                  return (
+                    <button
+                      key={factory}
+                      type="button"
+                      onClick={() => onSelectFactory(active ? 'ALL' : factory)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap border inline-flex items-center gap-1.5 ${
+                        active
+                          ? 'bg-gradient-to-r from-[#0a1633] to-cyan-700 text-white border-cyan-700 shadow-xs'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-cyan-400 hover:text-slate-900'
+                      }`}
+                    >
+                      <Factory className="w-3.5 h-3.5 opacity-80" />
+                      <span>
+                        {factory} ({cnt})
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1 p-1 bg-white rounded-lg border border-slate-200">
+                  {[
+                    { id: 'all' as const, label: `All (${scopedUpcomingStageCounts.total})` },
+                    {
+                      id: 'next_up' as const,
+                      label: `Next Up (${scopedUpcomingStageCounts.nextUp})`,
+                    },
+                    {
+                      id: 'queued' as const,
+                      label: `Queued (${scopedUpcomingStageCounts.queued})`,
+                    },
+                  ].map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => setUpcomingStageFilter(st.id)}
+                      className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-all cursor-pointer whitespace-nowrap ${
+                        upcomingStageFilter === st.id
+                          ? 'bg-cyan-700 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={upcomingSearch}
+                    onChange={(e) => setUpcomingSearch(e.target.value)}
+                    placeholder="Search PG#, style, line..."
+                    aria-label="Search upcoming styles by PG number, style, or line"
+                    className="h-8 w-48 sm:w-56 pl-8 pr-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-cyan-600"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                    <th className="py-3 px-3 text-center whitespace-nowrap w-24">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleTicked}
+                          disabled={visibleTargetIds.length === 0}
+                          onChange={(e) => {
+                            onBulkToggleUpcomingFoSelection(visibleTargetIds, e.target.checked);
+                            if (e.target.checked && visibleTargetIds.length > 0) {
+                              setTopCheckNotice(
+                                `Ticked ${visibleTargetIds.length} upcoming style(s) — collected in Saved Box below.`
+                              );
+                            }
+                          }}
+                          aria-label="Tick all visible upcoming styles to save in bottom box"
+                          className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600 cursor-pointer accent-emerald-600"
+                        />
+                        <span>Checklist</span>
+                      </label>
+                    </th>
+                    <th className="py-3 px-4 whitespace-nowrap">Factory · Line</th>
+                    <th className="py-3 px-4 whitespace-nowrap">PG # · Stage &amp; Style</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">Order &amp; Issue Qty</th>
+                    <th className="py-3 px-4 whitespace-nowrap">Plan End / Output Start</th>
+                    <th className="py-3 px-4 whitespace-nowrap">
+                      Input Start (End-{inputStartOffsetDays}D)
+                    </th>
+                    <th className="py-3 px-4 whitespace-nowrap">
+                      FO Date Needed (In-{upcomingFoOffsetDays}D)
+                    </th>
+                    <th className="py-3 px-4 whitespace-nowrap">FO Status &amp; Remark</th>
+                    <th className="py-3 px-4 text-right whitespace-nowrap">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-xs bg-white">
+                  {upcomingFactoryGroups.length === 0 ? (
+                    <tr>
+                      <td colSpan={9} className="py-12 px-4 text-center space-y-3">
+                        <div className="text-sm font-semibold text-slate-800">
+                          {dateRangeActive
+                            ? 'No upcoming styles found for the selected date range.'
+                            : upcomingSearch || upcomingStageFilter !== 'all'
+                              ? 'No upcoming styles match your current search or stage filter.'
+                              : selectedFactory === 'ALL'
+                                ? 'No upcoming styles found across any factory.'
+                                : `No upcoming styles found for ${selectedFactory}.`}
+                        </div>
+                        {(upcomingSearch || upcomingStageFilter !== 'all' || selectedFactory !== 'ALL') && (
+                          <div className="flex flex-wrap items-center justify-center gap-2">
+                            {(upcomingSearch || upcomingStageFilter !== 'all') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUpcomingSearch('');
+                                  setUpcomingStageFilter('all');
+                                }}
+                                className="px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold cursor-pointer"
+                              >
+                                Reset Filter
+                              </button>
+                            )}
+                            {selectedFactory !== 'ALL' && (
+                              <button
+                                type="button"
+                                onClick={() => onSelectFactory('ALL')}
+                                className="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#0a1633] to-cyan-700 text-white text-xs font-semibold cursor-pointer"
+                              >
+                                Show All Factories
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ) : (
+                    upcomingFactoryGroups.map((group) => (
+                      <Fragment key={`upcoming-group-${group.factory}`}>
+                        <tr
+                          className="bg-slate-100/90 border-y border-slate-200"
+                        >
+                          <td colSpan={9} className="py-2.5 px-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#0a1633] text-white font-display text-xs font-bold">
+                                  <Factory className="w-3.5 h-3.5 text-cyan-300" />
+                                  <span>{group.factory}</span>
+                                </span>
+                                <span className="font-mono text-xs font-semibold text-slate-800 tabular-nums">
+                                  {group.rows.length}{' '}
+                                  {group.rows.length === 1 ? 'Upcoming Style' : 'Upcoming Styles'}
+                                </span>
+                                <span className="text-[11px] text-slate-600 font-mono tabular-nums">
+                                  ({group.nextUpCount} Next Up · {group.queuedCount} Queued ·{' '}
+                                  {group.uniquePgCount} PGs)
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums text-slate-700">
+                                <span>
+                                  PG Order:{' '}
+                                  <strong className="text-slate-900">
+                                    {group.totalOrderQty.toLocaleString()}
+                                  </strong>
+                                </span>
+                                <span>
+                                  PG Issue:{' '}
+                                  <strong className="text-indigo-800">
+                                    {group.totalIssueQty.toLocaleString()}
+                                  </strong>{' '}
+                                  pcs
+                                </span>
+                                {selectedFactory === 'ALL' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onSelectFactory(group.factory)}
+                                    className="font-sans px-2 py-0.5 rounded border border-cyan-300 bg-white hover:bg-cyan-50 text-cyan-900 font-semibold cursor-pointer"
+                                  >
+                                    Only {group.factory}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                        {group.rows.map((row) => {
+                          const rec = row.rec;
+                          const isTickedSaved = Boolean(rec.upcomingFoSelected);
+                          const ocd = getOutputStartCountdown(row.daysToOutputStart);
+                          const scd = getNewStyleStartCountdown(row.daysToInputStart);
+
+                          const statusBadge = rec.isFullQtyReleased
+                            ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                            : rec.riskTier === 'critical'
+                              ? 'bg-red-50 text-red-800 border-red-200'
+                              : rec.riskTier === 'high' || rec.riskTier === 'plan_qty_pending'
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : rec.riskTier === 'monitoring'
+                                  ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                  : 'bg-emerald-50 text-emerald-800 border-emerald-200';
+
+                          return (
+                            <tr
+                              key={rec.id}
+                              className={`transition-colors ${
+                                rec.isFullQtyReleased
+                                  ? 'bg-emerald-50/30 hover:bg-emerald-50/60'
+                                  : isTickedSaved
+                                    ? 'bg-emerald-50/45 hover:bg-emerald-50/75'
+                                    : row.isLineNextUp
+                                      ? 'bg-cyan-50/25 hover:bg-cyan-50/50'
+                                      : 'hover:bg-blue-50/25'
+                              }`}
+                            >
+                              <td className="py-3 px-3 text-center whitespace-nowrap">
+                                <label className="inline-flex items-center justify-center gap-1.5 px-2 py-1 rounded-lg border border-slate-200 bg-white hover:border-emerald-400 hover:bg-emerald-50/40 cursor-pointer transition-colors select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={isTickedSaved}
+                                    onChange={(e) => {
+                                      const checked = e.target.checked;
+                                      onToggleUpcomingFoSelection(rec.id, checked);
+                                      if (checked) {
+                                        setTopCheckNotice(
+                                          `Ticked ${rec.factory} · ${rec.line} · ${rec.pgNumber} — collected in Saved Box below.`
+                                        );
+                                      } else {
+                                        setTopCheckNotice(null);
+                                      }
+                                    }}
+                                    aria-label={`Tick ${rec.factory} ${rec.line} ${rec.pgNumber} to save in bottom box`}
+                                    className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600 cursor-pointer accent-emerald-600"
+                                  />
+                                  <span className="text-[11px] font-semibold text-slate-700">
+                                    {isTickedSaved ? 'Saved' : 'Save'}
+                                  </span>
+                                </label>
+                              </td>
+
+                              <td className="py-3 px-4 whitespace-nowrap">
+                                <div className="font-bold text-slate-900">
+                                  {rec.factory} · {rec.line}
+                                </div>
+                                <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                  Slot {rec.slot} · {rec.capacityMc} Mc
+                                </div>
+                              </td>
+
+                              <td className="py-3 px-4 max-w-[280px]">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono font-bold text-slate-900 text-xs">
+                                    {rec.pgNumber}
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide border ${
+                                      row.isLineNextUp
+                                        ? 'bg-teal-100 text-teal-900 border-teal-200'
+                                        : 'bg-sky-50 text-sky-800 border-sky-200'
+                                    }`}
+                                  >
+                                    {row.isLineNextUp ? 'UPCOMING (NEXT)' : 'QUEUED'}
+                                  </span>
+                                  {rec.styleClassification === 'Booked Allocation' && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
+                                      BOOKED
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-slate-800 font-medium truncate mt-0.5" title={rec.style}>
+                                  {rec.style}
+                                </div>
+                                {row.isLineNextUp && row.runningRec && (
+                                  <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                                    After Run: {row.runningRec.pgNumber} (End{' '}
+                                    {formatDisplayDate(row.runningRec.endDateIso)})
+                                  </div>
+                                )}
+                              </td>
+
+                              <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                                <div className="font-bold text-slate-900">
+                                  {rec.plannedQty !== null ? (
+                                    `Ord: ${rec.plannedQty.toLocaleString()}`
+                                  ) : (
+                                    <span className="text-amber-700 font-normal">Ord Pending</span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] font-semibold text-indigo-700">
+                                  {row.issueQty !== null ? `Iss: ${row.issueQty.toLocaleString()}` : '—'}
+                                </div>
+                              </td>
+
+                              <td className="py-3 px-4 font-mono tabular-nums whitespace-nowrap">
+                                <div className="text-[11px] text-slate-500">
+                                  Plan End: {formatDisplayDate(rec.endDateIso)}
+                                </div>
+                                <div className="font-bold text-slate-900">
+                                  Out: {formatDisplayDate(row.outputStartIso)}
+                                </div>
+                                {ocd && <div className={`text-[11px] ${ocd.className}`}>{ocd.label}</div>}
+                              </td>
+
+                              <td className="py-3 px-4 font-mono tabular-nums whitespace-nowrap">
+                                <div className="font-semibold text-slate-800">
+                                  {formatDisplayDate(row.inputStartIso)}
+                                </div>
+                                {scd && <div className={`text-[11px] ${scd.className}`}>{scd.label}</div>}
+                              </td>
+
+                              <td className="py-3 px-4 font-mono tabular-nums whitespace-nowrap">
+                                {rec.isFullQtyReleased ? (
+                                  <span className="text-emerald-700 font-semibold text-[11px]">
+                                    Completed
+                                  </span>
+                                ) : (
+                                  <>
+                                    <div className="font-bold text-slate-900">
+                                      {formatDisplayDate(row.foDateNeededIso)}
+                                    </div>
+                                    {row.daysToFo !== null && (
+                                      <div
+                                        className={`text-[11px] ${
+                                          row.daysToFo <= 0
+                                            ? 'text-red-700 font-semibold'
+                                            : row.daysToFo <= 15
+                                              ? 'text-amber-700 font-medium'
+                                              : 'text-slate-500'
+                                        }`}
+                                      >
+                                        {row.daysToFo === 0
+                                          ? 'TODAY'
+                                          : row.daysToFo < 0
+                                            ? `${Math.abs(row.daysToFo)}d overdue`
+                                            : `in ${row.daysToFo}d`}
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+                              </td>
+
+                              <td className="py-3 px-4 min-w-[220px]">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold whitespace-nowrap ${statusBadge}`}
+                                >
+                                  {rec.isFullQtyReleased && <CheckCircle2 className="w-3 h-3" />}
+                                  <span>{rec.riskStatus}</span>
+                                </span>
+                                <div className="text-[11px] text-slate-600 mt-1">
+                                  FO: <span className="font-medium text-slate-800">{rec.foStatus}</span>
+                                  {rec.foNumber ? ` · #${rec.foNumber}` : ''}
+                                  {rec.sheetRemark ? ` · ${rec.sheetRemark}` : ''}
+                                </div>
+                              </td>
+
+                              <td className="py-3 px-4 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSelectFactory(rec.factory);
+                                    onSelectLine(rec.line);
+                                    onNavigateTab('tracker');
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <span>FO Tracker</span>
+                                  <ArrowRight className="w-3 h-3" />
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </Fragment>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         ) : (
           <div className="overflow-x-auto">
