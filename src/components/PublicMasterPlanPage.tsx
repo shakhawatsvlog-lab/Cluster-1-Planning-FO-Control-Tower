@@ -6,7 +6,6 @@ import type {
   MasterPlanMeta,
   PublicFoNeededResponse,
   PublicMasterPlanRecord,
-  PublicMasterPlanResponse,
 } from '../shared/plannerTypes.ts';
 import { BackendWakeupPanel } from './BackendWakeupPanel.tsx';
 import {
@@ -104,9 +103,6 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
   const [cachedFactories, setCachedFactories] = useState<FactoryName[]>([]);
   const [selectedFactory, setSelectedFactory] = useState<FactoryName | null>(null);
   const [records, setRecords] = useState<PublicMasterPlanRecord[]>([]);
-  const [cuttingSheetSummary, setCuttingSheetSummary] = useState<
-    PublicMasterPlanResponse['cuttingSheetSummary']
-  >(undefined);
   const [referenceDateIso, setReferenceDateIso] = useState(() =>
     new Date().toISOString().slice(0, 10)
   );
@@ -291,7 +287,6 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
       syncFactoryQueryParam(snapshot.selectedFactory);
       setRecords(snapshot.records);
       recordsCountRef.current = snapshot.records.length;
-      setCuttingSheetSummary(snapshot.cuttingSheetSummary);
       if (snapshot.referenceDateIso) setReferenceDateIso(snapshot.referenceDateIso);
       if (snapshot.branding?.companyName) setCompanyName(snapshot.branding.companyName);
       lastMasterVersionRef.current = snapshot.updatedAtIso || null;
@@ -460,7 +455,6 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
         syncFactoryQueryParam(savedSnapshot.selectedFactory);
         setRecords(savedSnapshot.records);
         recordsCountRef.current = savedSnapshot.records.length;
-        setCuttingSheetSummary(savedSnapshot.cuttingSheetSummary);
         if (savedSnapshot.referenceDateIso) {
           setReferenceDateIso(savedSnapshot.referenceDateIso);
         }
@@ -1240,7 +1234,6 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
                   referenceDateIso={referenceDateIso}
                   factoryRecords={factoryRecords}
                   filteredRecords={filteredRecords}
-                  cuttingSheetSummary={cuttingSheetSummary}
                   isFiltered={hasAnyFilter}
                   isSwitching={switchingFactory}
                 />

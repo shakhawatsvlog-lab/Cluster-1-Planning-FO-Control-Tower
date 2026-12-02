@@ -400,7 +400,6 @@ export function PublicFactoryPlanTable({
                       <th className="py-2.5 px-3.5 whitespace-nowrap">PG #</th>
                       <th className="py-2.5 px-3.5 whitespace-nowrap">Style / Description</th>
                       <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Planned Qty</th>
-                      <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Cutting Qty</th>
                       <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Output Qty</th>
                       <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Balance to Output</th>
                       <th className="py-2.5 px-3.5 whitespace-nowrap">Output Status</th>
@@ -453,9 +452,6 @@ export function PublicFactoryPlanTable({
                           >
                             {rec.plannedQty !== null ? rec.plannedQty.toLocaleString() : '—'}
                           </span>
-                        </td>
-                        <td className="py-2.5 px-3.5 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
-                          {rec.cuttingOutputQty.toLocaleString()}
                         </td>
                         <td className="py-2.5 px-3.5 text-right font-mono tabular-nums whitespace-nowrap">
                           {rec.outputQty !== null ? (
@@ -567,7 +563,6 @@ export function PublicFactoryPlanTable({
                   <th className="py-3 px-3 whitespace-nowrap">PG #</th>
                   <th className="py-3 px-3 whitespace-nowrap">Style / Description</th>
                   <th className="py-3 px-3 text-right whitespace-nowrap">Planned Qty</th>
-                  <th className="py-3 px-3 text-right whitespace-nowrap">Cutting Qty</th>
                   <th className="py-3 px-3 text-right whitespace-nowrap">Output Qty</th>
                   <th className="py-3 px-3 text-right whitespace-nowrap">Balance to Output</th>
                   <th className="py-3 px-3 whitespace-nowrap">Output Status</th>
@@ -627,9 +622,6 @@ export function PublicFactoryPlanTable({
                       >
                         {rec.plannedQty !== null ? rec.plannedQty.toLocaleString() : '—'}
                       </span>
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
-                      {rec.cuttingOutputQty.toLocaleString()}
                     </td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                       {rec.outputQty !== null ? (

@@ -11,7 +11,6 @@ import type {
   FactoryName,
   MasterPlanMeta,
   PublicMasterPlanRecord,
-  PublicMasterPlanResponse,
 } from '../shared/plannerTypes.ts';
 
 interface PublicFactorySummarySectionProps {
@@ -20,7 +19,6 @@ interface PublicFactorySummarySectionProps {
   referenceDateIso: string;
   factoryRecords: PublicMasterPlanRecord[];
   filteredRecords: PublicMasterPlanRecord[];
-  cuttingSheetSummary?: PublicMasterPlanResponse['cuttingSheetSummary'];
   isFiltered: boolean;
   isSwitching: boolean;
 }
@@ -31,7 +29,6 @@ export function PublicFactorySummarySection({
   referenceDateIso,
   factoryRecords,
   filteredRecords,
-  cuttingSheetSummary,
   isFiltered,
   isSwitching,
 }: PublicFactorySummarySectionProps) {
@@ -214,7 +211,7 @@ export function PublicFactorySummarySection({
         </div>
       </div>
 
-      {/* Cutting, Output & Packing Progress Panel */}
+      {/* Output & Packing Progress Panel */}
       <div className="ct-surface rounded-2xl p-4 sm:p-5 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -223,13 +220,10 @@ export function PublicFactorySummarySection({
             </span>
             <div>
               <h4 className="font-display text-sm font-semibold text-slate-950">
-                Cutting, Output &amp; Packing Progress — {selectedFactory}
+                Output &amp; Packing Progress — {selectedFactory}
               </h4>
               <p className="text-[11px] text-slate-500">
-                Live Cutting, Output &amp; Packing synced from linked online sheets
-                {cuttingSheetSummary && !cuttingSheetSummary.hasCuttingData
-                  ? ' · Awaiting cutting sync'
-                  : ''}
+                Live Output &amp; Packing synced from linked online sheets
               </p>
             </div>
           </div>
@@ -259,17 +253,7 @@ export function PublicFactorySummarySection({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 items-stretch">
-          <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 px-3.5 py-2.5">
-            <div className="text-[11px] font-medium text-slate-500">Cutting Qty</div>
-            <div className="font-mono tabular-nums text-base font-bold text-slate-950 mt-0.5">
-              {totalCuttingQty.toLocaleString()} pcs
-            </div>
-            <div className="text-[10px] text-slate-400">
-              {totalCuttingQty > 0 ? 'Live cutting total' : 'Awaiting cutting sync'}
-            </div>
-          </div>
-
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-stretch">
           <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 px-3.5 py-2.5">
             <div className="text-[11px] font-medium text-slate-500">Output Qty</div>
             <div className="font-mono tabular-nums text-base font-bold text-emerald-700 mt-0.5">
@@ -297,7 +281,7 @@ export function PublicFactorySummarySection({
             >
               {hasAnyOutputBalanceScope ? `${totalBalanceToOutput.toLocaleString()} pcs` : '—'}
             </div>
-            <div className="text-[10px] text-slate-400">Cutting Qty − Output Qty</div>
+            <div className="text-[10px] text-slate-400">Remaining balance to output</div>
           </div>
 
           <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 px-3.5 py-2.5 space-y-1.5 flex flex-col justify-center">
@@ -358,7 +342,7 @@ export function PublicFactorySummarySection({
             >
               {hasAnyBalanceScope ? `${totalBalanceToPack.toLocaleString()} pcs` : '—'}
             </div>
-            <div className="text-[10px] text-slate-400">Cutting Qty − Packing</div>
+            <div className="text-[10px] text-slate-400">Remaining balance to pack</div>
           </div>
 
           <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 px-3.5 py-2.5 space-y-1.5 flex flex-col justify-center">
