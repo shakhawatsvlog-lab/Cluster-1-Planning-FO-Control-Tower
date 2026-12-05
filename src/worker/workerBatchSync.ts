@@ -1089,21 +1089,21 @@ export async function stepSyncJobWorker(
         totalQty: batchQty,
         message:
           syncedEntries.length > 0
-            ? `Latest PG cut: ${syncedEntries.length} PGs (${batchQty.toLocaleString()} pcs)${outputUpdates.length > 0 ? ` · Output: ${outputUpdates.length} PGs` : ''}${packingUpdates.length > 0 ? ` · Packing: ${packingUpdates.length} PGs` : ''}`
+            ? `Latest PG input: ${syncedEntries.length} PGs (${batchQty.toLocaleString()} pcs)${outputUpdates.length > 0 ? ` · Output: ${outputUpdates.length} PGs` : ''}${packingUpdates.length > 0 ? ` · Packing: ${packingUpdates.length} PGs` : ''}`
             : outputUpdates.length > 0
               ? `Output Qty: ${outputUpdates.length} PG(s) (${outputBatchQty.toLocaleString()} pcs)`
               : packingUpdates.length > 0
                 ? `Packing Qty: ${packingUpdates.length} PG(s) (${packingBatchQty.toLocaleString()} pcs)`
                 : mergedProdRows.length > 0
                   ? `Synced ${mergedProdRows.length} production rows`
-                  : 'No PG# cutting, output, packing, or order qty found yet',
+                  : 'No PG# input, output, packing, or order qty found yet',
       };
 
       let summaryMsg = '';
       if (hasAnyUpdate) {
         const parts: string[] = [];
         if (syncedEntries.length > 0) {
-          parts.push(`${syncedEntries.length} PG latest cutting totals (${batchQty.toLocaleString()} pcs)`);
+          parts.push(`${syncedEntries.length} PG latest input totals (${batchQty.toLocaleString()} pcs)`);
         }
         if (outputUpdates.length > 0) {
           parts.push(`Output Qty for ${outputUpdates.length} PG(s) (${outputBatchQty.toLocaleString()} pcs)`);
@@ -1119,7 +1119,7 @@ export async function stepSyncJobWorker(
       } else if (totalUnmatched > 0) {
         summaryMsg = `Connected to ${targetFactory} sheet, but 0 of ${totalUnmatched} PG# rows matched Master Plan (${allSamples.slice(0, 3).join(', ')}).`;
       } else {
-        summaryMsg = `Connected to ${targetFactory} sheet, but no PG# cutting, output, packing, or order qty rows were found yet.`;
+        summaryMsg = `Connected to ${targetFactory} sheet, but no PG# input, output, packing, or order qty rows were found yet.`;
       }
 
       const logEntry: CuttingSheetSyncLog = {

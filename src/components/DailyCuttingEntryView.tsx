@@ -413,7 +413,7 @@ export function DailyCuttingEntryView({
           key: `cutting::${fac}`,
           role: 'cutting',
           scope: fac,
-          roleLabel: 'Cutting',
+          roleLabel: 'Input Qty',
           scopeLabel: fac,
           url,
           factoryStatus: cuttingSheetSync.factoryStatuses?.[fac],
@@ -425,7 +425,7 @@ export function DailyCuttingEntryView({
         key: 'cutting::combined',
         role: 'cutting',
         scope: 'combined',
-        roleLabel: 'Cutting / Combined',
+        roleLabel: 'Input Qty / Combined',
         scopeLabel: 'All Factories',
         url: cuttingSheetSync.sheetUrl.trim(),
       });
@@ -700,15 +700,14 @@ export function DailyCuttingEntryView({
       const line = rec?.line || `Line ${idx + 1}`;
       const style = (rec?.style || 'Sample Style').replace(/"/g, '""');
       const orderQty = rec?.plannedQty || 45000;
-      const cutInputQty = rec?.cuttingInputQty || 14000;
-      const cutQty = rec?.cuttingFinishedQty || 12500;
+      const inputQty = rec?.cuttingInputQty || rec?.cuttingFinishedQty || 14000;
       const outputQty = rec?.outputQty ?? 11800;
       const packQty = rec?.packingQty ?? 11200;
       const targetQty = rec?.dailyTargetQty || 1500;
-      return `${referenceDateIso},${fac},${line},${pg},"${style}",${orderQty},${cutInputQty},${cutQty},${outputQty},${packQty},${targetQty},Latest Daily Update`;
+      return `${referenceDateIso},${fac},${line},${pg},"${style}",${orderQty},${inputQty},${outputQty},${packQty},${targetQty},Latest Daily Update`;
     });
     const csvContent = [
-      'Date,Factory,Line,PG#,Style,Order Qty,Cutting Input Qty,Total Cutting Qty,Output Qty,Packing Qty,Daily Target,Remarks',
+      'Date,Factory,Line,PG#,Style,Order Qty,Input Qty,Output Qty,Packing Qty,Daily Target,Remarks',
       ...sampleRows,
     ].join('\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -1025,7 +1024,7 @@ export function DailyCuttingEntryView({
                 </span>
               </div>
               <p className="text-xs text-slate-300 mt-1 max-w-3xl">
-                Supports <strong className="text-white">SharePoint / OneDrive Excel links</strong>, <strong className="text-white">Google Sheets links</strong>, or direct <strong className="text-white">.xlsx / .csv file upload</strong>. Automatically collects <strong className="text-white">Cutting Input, Cutting Output, Output Qty, Packing Qty, Order Qty, and Daily Target</strong> across ALEX 1, 3, 5, and 12.
+                Supports <strong className="text-white">SharePoint / OneDrive Excel links</strong>, <strong className="text-white">Google Sheets links</strong>, or direct <strong className="text-white">.xlsx / .csv file upload</strong>. Automatically collects <strong className="text-white">Input Qty, Output Qty, Packing Qty, Order Qty, and Daily Target</strong> across ALEX 1, 3, 5, and 12.
               </p>
             </div>
           </div>
@@ -1491,7 +1490,7 @@ export function DailyCuttingEntryView({
                 className="h-9 px-3 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
               >
                 <option value="auto">Auto-Detect (PG# Tabs, Daily Rows, or Date Columns)</option>
-                <option value="daily_rows">Daily Rows (Date + PG# + Cutting Qty)</option>
+                <option value="daily_rows">Daily Rows (Date + PG# + Input Qty)</option>
                 <option value="cumulative_pg">PG# Summary Total (Cumulative Qty)</option>
               </select>
             </div>
@@ -1522,7 +1521,7 @@ export function DailyCuttingEntryView({
                 ) : (
                   <ChevronDown className="w-3.5 h-3.5" />
                 )}
-                <span>Combined Master Cutting/Output/Packing Link (Optional — 1 file for all 4 factories)</span>
+                <span>Combined Master Input/Output/Packing Link (Optional — 1 file for all 4 factories)</span>
               </button>
 
               <button
@@ -1575,7 +1574,7 @@ export function DailyCuttingEntryView({
                     Output Sheet Online Links (Auto-Collected into Output Qty &amp; Balance to Output)
                   </span>
                   <span className="text-[10px] text-slate-400">
-                    Leave blank if Output Qty is already a column/tab inside your Cutting links above
+                    Leave blank if Output Qty is already a column/tab inside your Input links above
                   </span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
@@ -1626,7 +1625,7 @@ export function DailyCuttingEntryView({
                     Packing Sheet Online Links (Auto-Collected into Packing Qty &amp; Balance to Pack)
                   </span>
                   <span className="text-[10px] text-slate-400">
-                    Leave blank if Packing is already a column/tab inside your Cutting links above
+                    Leave blank if Packing is already a column/tab inside your Input links above
                   </span>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
@@ -1678,7 +1677,7 @@ export function DailyCuttingEntryView({
             <div className="space-y-0.5">
               <div className="text-xs font-semibold text-white flex items-center gap-2">
                 <Upload className="w-3.5 h-3.5 text-emerald-300" />
-                <span>Direct .xlsx / .csv Cutting Sheet Upload (Per-Factory Merge)</span>
+                <span>Direct .xlsx / .csv Input Sheet Upload (Per-Factory Merge)</span>
               </div>
               <p className="text-[11px] text-slate-300">
                 Uploading a factory workbook (e.g. <code className="text-blue-200">Alex-3 Followup updated sheet.xlsx</code>) updates <strong className="text-white">only that factory</strong> — all other factories&apos; data stays preserved.
@@ -1935,7 +1934,7 @@ export function DailyCuttingEntryView({
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-800/70">
             <div className="bg-slate-900/75 border border-emerald-800/50 rounded-lg px-3 py-2 flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-slate-300">Cutting Synced</span>
+              <span className="text-[11px] font-medium text-slate-300">Input Qty Synced</span>
               <span className="font-mono text-xs font-semibold text-emerald-300">
                 {cuttingRowCount.toLocaleString()} rows · {cuttingTotalQty.toLocaleString()} pcs
               </span>
@@ -2088,7 +2087,7 @@ export function DailyCuttingEntryView({
                     <th className="py-2 px-2.5">Style</th>
                     <th className="py-2 px-2.5">PO</th>
                     <th className="py-2 px-2.5">PG#</th>
-                    <th className="py-2 px-2.5 text-right text-emerald-300">Cutting</th>
+                    <th className="py-2 px-2.5 text-right text-emerald-300">Input Qty</th>
                     <th className="py-2 px-2.5 text-right text-teal-300">Output</th>
                     <th className="py-2 px-2.5 text-right text-cyan-300">Packing</th>
                   </tr>
@@ -2130,7 +2129,7 @@ export function DailyCuttingEntryView({
 
         <div className="text-[11px] text-slate-300 flex flex-wrap items-center justify-between gap-2">
           <span>
-            Online Link Tip: Works with <strong className="text-white">SharePoint / OneDrive Excel</strong> (<code className="bg-slate-800 px-1.5 py-0.5 rounded text-blue-200">Anyone with the link</code>) and <strong className="text-white">Google Sheets</strong>. Dynamically matches exact column headers for <strong className="text-white">Cutting, Output, Packing, Order Qty,</strong> and <strong className="text-white">Daily Target</strong>.
+            Online Link Tip: Works with <strong className="text-white">SharePoint / OneDrive Excel</strong> (<code className="bg-slate-800 px-1.5 py-0.5 rounded text-blue-200">Anyone with the link</code>) and <strong className="text-white">Google Sheets</strong>. Dynamically matches exact column headers for <strong className="text-white">Input Qty, Output, Packing, Order Qty,</strong> and <strong className="text-white">Daily Target</strong>.
           </span>
         </div>
 
@@ -2206,14 +2205,14 @@ export function DailyCuttingEntryView({
         <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/60">
           <div>
             <h3 className="font-display text-sm font-semibold text-slate-900">
-              PG-Wise Latest Cutting, Output, Packing &amp; Daily Target ({pgTotalsSummary.pgCount} PG#)
+              PG-Wise Latest Input, Output, Packing &amp; Daily Target ({pgTotalsSummary.pgCount} PG#)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               Order Qty:{' '}
               <span className="font-mono font-semibold text-slate-900">
                 {pgTotalsSummary.totalOrderQty.toLocaleString()}
               </span>{' '}
-              pcs · Cutting Output:{' '}
+              pcs · Input Qty:{' '}
               <span className="font-mono font-semibold text-teal-700">
                 {pgTotalsSummary.totalCutQty.toLocaleString()}
               </span>{' '}
@@ -2270,14 +2269,14 @@ export function DailyCuttingEntryView({
                 <th className="py-2.5 px-3.5 whitespace-nowrap">Style · Lines</th>
                 <th className="py-2.5 px-3.5 whitespace-nowrap">Latest Update Date</th>
                 <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Order Qty (PG)</th>
-                <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Cutting Output</th>
+                <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Input Qty</th>
                 <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Output Qty (Admin)</th>
                 <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Balance to Output</th>
                 <th className="py-2.5 px-3.5 whitespace-nowrap">Output Status</th>
                 <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Packing Qty (Admin)</th>
                 <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Balance to Pack</th>
                 <th className="py-2.5 px-3.5 whitespace-nowrap">Packing Status</th>
-                <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Balance to Cut</th>
+                <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Balance to Input</th>
                 <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Daily Target</th>
                 <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Days Left</th>
                 <th className="py-2.5 px-3.5 whitespace-nowrap">Source</th>
@@ -2287,7 +2286,7 @@ export function DailyCuttingEntryView({
               {pgSummaryRows.length === 0 ? (
                 <tr>
                   <td colSpan={16} className="py-8 text-center text-slate-500">
-                    No PG-wise cutting or order qty synced yet for this filter. Upload an .xlsx / .csv file or sync an online link above.
+                    No PG-wise input or order qty synced yet for this filter. Upload an .xlsx / .csv file or sync an online link above.
                   </td>
                 </tr>
               ) : (
@@ -2480,11 +2479,11 @@ export function DailyCuttingEntryView({
           <div>
             <h2 className="font-display text-sm font-semibold text-slate-900">
               {cuttingSheetSync.enabled
-                ? 'Manual Cutting Entry (Optional Adjustment — Auto-Sync Active Above)'
-                : 'Daily-Wise Cutting Qty Data Entry'}
+                ? 'Manual Input Entry (Optional Adjustment — Auto-Sync Active Above)'
+                : 'Daily-Wise Input Qty Data Entry'}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Entries recorded here auto-sum into Cutting Finished Qty in Fabric Order Tracker. Set Order Status to &ldquo;Order Closed&rdquo; when a PG completes.
+              Entries recorded here auto-sum into Input Qty in Fabric Order Tracker. Set Order Status to &ldquo;Order Closed&rdquo; when a PG completes.
             </p>
           </div>
           {targetRecord && (
@@ -2529,7 +2528,7 @@ export function DailyCuttingEntryView({
         <form onSubmit={handleFormSubmit} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
           <div className="flex flex-col gap-1">
             <label htmlFor="cut-date" className="text-xs font-medium text-slate-600">
-              Cutting Date
+              Input Date
             </label>
             <input
               id="cut-date"
@@ -2604,7 +2603,7 @@ export function DailyCuttingEntryView({
 
           <div className="flex flex-col gap-1">
             <label htmlFor="cut-qty" className="text-xs font-medium text-slate-600">
-              Today&apos;s Cutting Qty
+              Today&apos;s Input Qty
             </label>
             <input
               id="cut-qty"
@@ -2639,7 +2638,7 @@ export function DailyCuttingEntryView({
               className="w-full h-10 px-4 rounded-lg bg-gradient-to-r from-[#0a1633] to-cyan-700 hover:brightness-110 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer"
             >
               <Plus className="w-4 h-4" />
-              <span>Save Cutting Entry</span>
+              <span>Save Input Entry</span>
             </button>
           </div>
         </form>
@@ -2662,7 +2661,7 @@ export function DailyCuttingEntryView({
               </div>
             </div>
             <div>
-              <div className="text-slate-500">Cutting Finished Total</div>
+              <div className="text-slate-500">Input Qty Total</div>
               <div className="font-mono tabular-nums font-semibold text-teal-700 mt-0.5">
                 {targetRecord.cuttingFinishedQty.toLocaleString()} pcs
               </div>
@@ -2676,7 +2675,7 @@ export function DailyCuttingEntryView({
               </div>
             </div>
             <div>
-              <div className="text-slate-500">Cutting Days Left</div>
+              <div className="text-slate-500">Input Days Left</div>
               <div
                 className={`font-mono tabular-nums font-semibold mt-0.5 ${
                   targetRecord.isCuttingWithin10Days ? 'text-red-700' : 'text-slate-900'
@@ -2705,7 +2704,7 @@ export function DailyCuttingEntryView({
               Active Running Lines — Quick Daily Entry &amp; Order Status ({runningLinesInScope.length} Lines)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Update Order Qty, Daily Target, End Date, log daily cutting, or change Order Status to &ldquo;Order Closed&rdquo; to immediately move to the next style.
+              Update Order Qty, Daily Target, End Date, log daily input, or change Order Status to &ldquo;Order Closed&rdquo; to immediately move to the next style.
             </p>
           </div>
         </div>
@@ -2718,12 +2717,12 @@ export function DailyCuttingEntryView({
                 <th className="py-2.5 px-3 whitespace-nowrap">Running Style</th>
                 <th className="py-2.5 px-3 text-right whitespace-nowrap">Order Qty</th>
                 <th className="py-2.5 px-3 text-right whitespace-nowrap">Daily Target</th>
-                <th className="py-2.5 px-3 text-right whitespace-nowrap">Cut Finished</th>
+                <th className="py-2.5 px-3 text-right whitespace-nowrap">Input Qty</th>
                 <th className="py-2.5 px-3 text-right whitespace-nowrap">Output Qty (Admin)</th>
                 <th className="py-2.5 px-3 text-right whitespace-nowrap">Packing Qty (Admin)</th>
                 <th className="py-2.5 px-3 text-right whitespace-nowrap">Days Left</th>
                 <th className="py-2.5 px-3 whitespace-nowrap">End Date (Edit)</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Add Cutting ({entryDateIso.slice(5)})</th>
+                <th className="py-2.5 px-3 whitespace-nowrap">Add Input ({entryDateIso.slice(5)})</th>
                 <th className="py-2.5 px-3 whitespace-nowrap">Order Status</th>
               </tr>
             </thead>
@@ -2893,10 +2892,10 @@ export function DailyCuttingEntryView({
         <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
           <div>
             <h3 className="font-display text-sm font-semibold text-slate-900">
-              Daily Cutting Entry History ({cuttingEntries.length} Records)
+              Daily Input Entry History ({cuttingEntries.length} Records)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              All logged daily cutting records feeding into Fabric Order Tracker.
+              All logged daily input records feeding into Fabric Order Tracker.
             </p>
           </div>
         </div>
@@ -2908,7 +2907,7 @@ export function DailyCuttingEntryView({
                 <th className="py-2.5 px-3.5">Factory · Line</th>
                 <th className="py-2.5 px-3.5">PG #</th>
                 <th className="py-2.5 px-3.5">Style</th>
-                <th className="py-2.5 px-3.5 text-right">Cutting Qty</th>
+                <th className="py-2.5 px-3.5 text-right">Input Qty</th>
                 <th className="py-2.5 px-3.5">Source</th>
                 <th className="py-2.5 px-3.5">Remarks</th>
                 <th className="py-2.5 px-3.5 text-center">Remove</th>
@@ -2918,7 +2917,7 @@ export function DailyCuttingEntryView({
               {cuttingEntries.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-8 text-center text-slate-500">
-                    No daily cutting entries logged yet. Link an Online Sheet above for automatic updates, or use the manual form.
+                    No daily input entries logged yet. Link an Online Sheet above for automatic updates, or use the manual form.
                   </td>
                 </tr>
               ) : (

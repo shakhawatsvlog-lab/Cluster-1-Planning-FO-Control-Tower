@@ -703,7 +703,7 @@ export interface ParsedSheetResult {
 export type SheetSyncRole = 'cutting' | 'output' | 'packing';
 
 const KNOWN_HARMLESS_NON_METRIC_HEADER =
-  /^(sl|sl#|sl no|sr no|s n|no|#|color|colour|buyer|customer|brand|season|item|category|product|final insp|insp date|inspection date|loading date|shipment date|ship date|etd|eta|week|month|year|day|shift|smv|eff|efficiency|manpower|mp|operator|helper|machine|mc|bal|balance|remain|remaining|short|excess|wip|stock|defect|alter|reject|dhU|remarks|remark|note|notes|comment|status)$/;
+  /^(sl|sl#|sl no|sr no|s n|no|#|color|colour|buyer|customer|brand|season|item|category|product|final insp|insp date|inspection date|loading date|shipment date|ship date|etd|eta|week|month|year|day|shift|smv|eff|efficiency|manpower|mp|operator|helper|machine|mc|bal|balance|remain|remaining|short|excess|wip|stock|defect|alter|reject|dhu|remarks|remark|note|notes|comment|status|cut|cutting|cut qty|cutting qty|cutting output|cutting finished|ttl cut|total cut|cut till|daily cut|daily cutting|today cut|cut bal|input bal|output bal|pack bal)$/;
 
 export function parseSheetRowsMatrix(params: {
   rows: string[][];
@@ -767,10 +767,10 @@ export function parseSheetRowsMatrix(params: {
     const hasPgHeader = /\bpg\b|pg#|pg no|pg number|\bp\s*g\b/.test(joined);
     const hasPoOrStyleOrLine = /\bpo\b|po no|po#|po number|purchase order|\bstyle\b|\bline\b|\bfloor\b|\bdate\b/.test(joined);
     const hasProdCol =
-      /cut|pack|packed|packing|output|sew|sewing|prod|production|finish|carton|ctn|poly|qty|pcs|total|ttl|factory|unit|date|line|floor|target|fo/.test(
+      /input|cut|pack|packed|packing|output|sew|sewing|prod|production|finish|carton|ctn|poly|qty|pcs|total|ttl|factory|unit|date|line|floor|target|fo/.test(
         joined
       ) || rows[i].some((c) => parseFlexibleSheetDate(c, fallbackYear) !== null);
-    if ((hasPgHeader && hasProdCol) || (hasPoOrStyleOrLine && /\b(cut|cutting|output|sew|sewing|pack|packed|packing)\b/.test(joined))) {
+    if ((hasPgHeader && hasProdCol) || (hasPoOrStyleOrLine && /\b(input|cut|cutting|output|sew|sewing|pack|packed|packing)\b/.test(joined))) {
       headerIdx = i;
       break;
     }
@@ -821,6 +821,7 @@ export function parseSheetRowsMatrix(params: {
   const colStyle = findCol([/^des$/, /^style$/, /^style no$/, /^style#$/, /description/, /style name/]);
   const colDate = findCol([
     /^date$/,
+    /input date/,
     /cutting date/,
     /output date/,
     /sewing date/,
@@ -860,57 +861,40 @@ export function parseSheetRowsMatrix(params: {
     )
   );
 
-  // Strictly separate Cutting vs Output (Sewing Output) vs Packing columns
-  const isExcludedCuttingHeader = (h: string): boolean =>
-    /\b(sew|sewing|pack|packed|packing|bal|balance|remain|remaining|left|due|short|excess|rate|percent|pct|status|target|plan|order|po|fo)\b/.test(
-      h
-    );
-  const cuttingPatterns: RegExp[] = [
-    /today.*cut/,
-    /daily.*cut/,
-    /cutting\s*output/,
-    /cutting\s*qty/,
-    /cut\s*qty/,
-    /cutting\s*finished/,
-    /ttl.*cut/,
-    /total.*cut/,
-    /cut.*till/,
-    /^cutting$/,
-    /^cut$/,
-  ];
-  let colQty = isMetricOnlyRole
-    ? -1
-    : normHeaders.findIndex(
-        (h, idx) =>
-          !reservedCols.has(idx) &&
-          !isExcludedCuttingHeader(h) &&
-          cuttingPatterns.some((p) => p.test(h))
-      );
-
+  // Strictly collect Input Qty (not Cutting Qty), Output (Sewing Output), and Packing columns
   const isExcludedInputHeader = (h: string): boolean =>
-    /\b(sew|sewing|pack|packed|packing|output|bal|balance|remain|remaining|left|due|short|excess|rate|percent|pct|status|target|plan)\b/.test(
+    /\b(sew(?:ing)?\s*output|cut(?:ting)?\s*output|output|pack|packed|packing|bal|balance|remain|remaining|left|due|short|excess|rate|percent|pct|status|target|plan|order|po|fo|est|start|date|need|req|required)\b/.test(
       h
     );
-  const colCuttingInput = isMetricOnlyRole
+  const inputPatterns: RegExp[] = [
+    /today.*input/,
+    /daily.*input/,
+    /cutting\s*input/,
+    /cut\s*input/,
+    /line\s*input/,
+    /sew(?:ing)?\s*input/,
+    /prod(?:uction)?\s*input/,
+    /fabric\s*input/,
+    /input\s*qty/,
+    /input\s*pcs/,
+    /input\s*finished/,
+    /ttl.*input/,
+    /total.*input/,
+    /cum(?:ulative)?.*input/,
+    /input.*till/,
+    /input\s*total/,
+    /input\s*ttl/,
+    /^input$/,
+  ];
+  const colQty = isMetricOnlyRole
     ? -1
     : normHeaders.findIndex(
         (h, idx) =>
           !reservedCols.has(idx) &&
-          idx !== colQty &&
           !isExcludedInputHeader(h) &&
-          [
-            /cutting\s*input/,
-            /cut\s*input/,
-            /ttl\s*input/,
-            /total\s*input/,
-            /input\s*qty/,
-            /fabric\s*input/,
-            /^input$/,
-          ].some((p) => p.test(h))
+          inputPatterns.some((p) => p.test(h))
       );
-  if (!isMetricOnlyRole && colQty === -1 && colCuttingInput !== -1 && /ttl\s*input/.test(normHeaders[colCuttingInput])) {
-    colQty = colCuttingInput;
-  }
+  const colCuttingInput = colQty;
 
   const isExcludedPackingHeader = (h: string): boolean =>
     /\b(bal|balance|remain|remaining|left|due|short|excess|rate|percent|pct|status|target|plan|cut|cutting|sew|sewing)\b/.test(
@@ -1017,15 +1001,10 @@ export function parseSheetRowsMatrix(params: {
 
   let colOrderQty = colOrderQtyExplicit;
   if (!isMetricOnlyRole) {
-    if (colOrderQty === -1 && colQty !== -1) {
+    if (colOrderQty === -1) {
       colOrderQty = findCol(
         [/^qty$/],
         new Set([...reservedCols, colQty, colCuttingInput, colOutputQty, colPackingQty].filter((x) => x !== -1))
-      );
-    } else if (colQty === -1) {
-      colQty = findCol(
-        [/^qty$/, /^pcs$/],
-        new Set([...reservedCols, colCuttingInput, colOutputQty, colPackingQty].filter((x) => x !== -1))
       );
     }
   } else if (colOrderQty === colPackingQty || colOrderQty === colOutputQty) {
@@ -1138,7 +1117,7 @@ export function parseSheetRowsMatrix(params: {
   }
   if (!hasAnyMetricCol) {
     throw new Error(
-      `Could not find Cutting Qty, Output Qty, Packing Qty, Order Qty, Daily Target, or Remarks columns${sheetLabel ? ` in "${sheetLabel}"` : ''}.`
+      `Could not find Input Qty, Output Qty, Packing Qty, Order Qty, Daily Target, or Remarks columns${sheetLabel ? ` in "${sheetLabel}"` : ''}.`
     );
   }
 
@@ -1148,16 +1127,14 @@ export function parseSheetRowsMatrix(params: {
       ? dateMatrixCols.length >= 2 && colOutputQty === -1 && colDate === -1
       : dateMatrixCols.length >= 2 && (colQty === -1 || syncMode === 'daily_rows') && colDate === -1;
 
+  const isMultiPoSummary = colDate === -1 && colPo !== -1 && syncMode !== 'cumulative_pg';
   const isCumulativeCol =
     syncMode === 'cumulative_pg' ||
-    (colQty !== -1 &&
-      /(ttl|total|till|cum|finished|ttl input)/.test(normHeaders[colQty]) &&
+    (!isMultiPoSummary &&
+      colQty !== -1 &&
+      /(ttl|total|till|cum|finished)/.test(normHeaders[colQty]) &&
       !/(daily|today)/.test(normHeaders[colQty]));
-  const isInputCumulativeCol =
-    syncMode === 'cumulative_pg' ||
-    (colCuttingInput !== -1 &&
-      /(ttl|total|till|cum|input)/.test(normHeaders[colCuttingInput]) &&
-      !/(daily|today)/.test(normHeaders[colCuttingInput]));
+  const isInputCumulativeCol = isCumulativeCol;
   const isOutputCumulativeCol =
     colDate !== -1 &&
     (syncMode === 'cumulative_pg' ||
@@ -1529,12 +1506,14 @@ export function parseSheetRowsMatrix(params: {
           }
         } else {
           const prevDateVal = grp.cuttingByDate.get(dc.dateIso) ?? 0;
-          grp.cuttingByDate.set(
-            dc.dateIso,
-            isCumulativeCol ? Math.max(prevDateVal, qty) : prevDateVal + qty
-          );
+          const nextDateVal = isCumulativeCol ? Math.max(prevDateVal, qty) : prevDateVal + qty;
+          grp.cuttingByDate.set(dc.dateIso, nextDateVal);
+          grp.inputByDate.set(dc.dateIso, nextDateVal);
           if (!grp.latestCuttingDateIso || dc.dateIso > grp.latestCuttingDateIso) {
             grp.latestCuttingDateIso = dc.dateIso;
+          }
+          if (!grp.latestInputDateIso || dc.dateIso > grp.latestInputDateIso) {
+            grp.latestInputDateIso = dc.dateIso;
           }
         }
       }
@@ -1655,6 +1634,24 @@ export function parseSheetRowsMatrix(params: {
       }
 
       if (finalCuttingQty > 0) {
+        if (!isMetricOnlyRole && finalCuttingInputQty === null) {
+          finalCuttingInputQty = finalCuttingQty;
+          const existingPatch = recordUpdates.find((u) => u.primaryRecordId === grp.primaryRecord.id);
+          if (existingPatch) {
+            existingPatch.cuttingInputQty = finalCuttingInputQty;
+          } else {
+            recordUpdates.push({
+              primaryRecordId: grp.primaryRecord.id,
+              recordIds: Array.from(grp.allRecordIds),
+              plannedQty: null,
+              dailyTargetQty: null,
+              cuttingInputQty: finalCuttingInputQty,
+              outputQty: null,
+              packingQty: null,
+              foFullQtyReleased: false,
+            });
+          }
+        }
         totalQty += finalCuttingQty;
         const note = Array.from(grp.remarks).join(' · ');
         entries.push({
@@ -1667,8 +1664,8 @@ export function parseSheetRowsMatrix(params: {
           style: grp.primaryRecord.style,
           cuttingQty: finalCuttingQty,
           remarks: note
-            ? `Latest Total Cut (${latestDate}) · ${note}`
-            : `Latest Total Cut (${latestDate})`,
+            ? `Latest Total Input (${latestDate}) · ${note}`
+            : `Latest Total Input (${latestDate})`,
           source: 'sheet',
         });
       }
@@ -1904,6 +1901,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
     let remarkFromMeta = '';
     let releasedFromMeta = false;
 
+    let inputFromMeta: number | null = null;
     let outputFromMeta: number | null = null;
     let packFromMeta: number | null = null;
     for (let r = 1; r <= Math.min(10, ws.rowCount); r++) {
@@ -1919,6 +1917,11 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
       } else if (/per\s*day\s*target|daily\s*target|target\s*\/?\s*day/.test(k)) {
         const tVal = parseNumericCell(v);
         if (tVal) dailyTargetFromMeta = tVal;
+      } else if (
+        /^(input|input\s*qty|cutting\s*input|cut\s*input|line\s*input|sewing\s*input|sew\s*input|ttl\s*input|total\s*input|input\s*till)$/.test(k)
+      ) {
+        const iVal = parseNumericCell(v);
+        if (iVal) inputFromMeta = iVal;
       } else if (
         /^(output|output\s*qty|sewing\s*output|sew\s*output|prod(?:uction)?\s*output|ttl\s*output|total\s*output|output\s*till)$/.test(k)
       ) {
@@ -1958,27 +1961,24 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
     const pgNumber = pgFromMeta ?? pgFromTabName;
     const extraCodes = extractExtraStyleCodeTokens(`${ws.name} ${styleFromMeta}`);
 
-    // Scan PO table header (Qty, Cut - till, Output - till, & Pack - till) and Po Data TTL / Daywise date rows
+    // Scan PO table header (Qty, Input - till, Output - till, & Pack - till) and Po Data TTL rows
     let poHeaderRow = -1;
     let poQtyCol = -1;
-    let poCutCol = -1;
+    let poInputCol = -1;
     let poOutCol = -1;
     let poPackCol = -1;
     let poTtlQty: number | null = null;
-    let poTtlCut: number | null = null;
+    let poTtlInput: number | null = null;
     let poTtlOutput: number | null = null;
     let poTtlPack: number | null = null;
-    let daywiseTotalCut: number | null = null;
     let poSumQty = 0;
-    let poSumCut = 0;
+    let poSumInput = 0;
     let poSumOutput = 0;
     let poSumPack = 0;
 
-    // Scan Daily Cutting / Output / Packing table header (e.g. "DATE/Line | Daily Cutting | Daily Output | Daily Packing | Daily Target...")
+    // Scan Daily Input / Output / Packing table header (e.g. "DATE/Line | Daily Input | Daily Output | Daily Packing | Daily Target...")
     let dailyHeaderRow = -1;
-    let dailyHeaderIsCumulative = false;
     let dateColIdx = 1;
-    let cutColIdx = -1;
     let cutInputColIdx = -1;
     let cutInputIsCumulative = false;
     let outColIdx = -1;
@@ -1997,8 +1997,10 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
 
       if (poHeaderRow === -1 && r >= 7 && r <= 20) {
         const qCol = cellTexts.findIndex((t) => t === 'qty' || t === 'order qty' || t === 'po qty');
-        const cCol = cellTexts.findIndex((t) =>
-          /^(cut till|cut - till|ttl cut|total cut|cut qty)$/.test(t)
+        const iCol = cellTexts.findIndex((t) =>
+          /^(input till|input - till|ttl input|total input|input qty|cutting input|cut input|line input|sewing input|sew input|input)$/.test(
+            t
+          )
         );
         const oCol = cellTexts.findIndex((t) =>
           /^(output till|output - till|ttl output|total output|output qty|sewing output|sew output|output)$/.test(t)
@@ -2006,10 +2008,10 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
         const pCol = cellTexts.findIndex((t) =>
           /^(pack till|pack - till|ttl pack|total pack|packing qty|packed qty|packing|packed)$/.test(t)
         );
-        if (qCol !== -1 && (cellTexts.includes('po') || cellTexts.includes('color') || cCol !== -1 || oCol !== -1 || pCol !== -1)) {
+        if (qCol !== -1 && (cellTexts.includes('po') || cellTexts.includes('color') || iCol !== -1 || oCol !== -1 || pCol !== -1)) {
           poHeaderRow = r;
           poQtyCol = qCol + 1;
-          poCutCol = cCol !== -1 ? cCol + 1 : -1;
+          poInputCol = iCol !== -1 ? iCol + 1 : -1;
           poOutCol = oCol !== -1 ? oCol + 1 : -1;
           poPackCol = pCol !== -1 ? pCol + 1 : -1;
         }
@@ -2020,9 +2022,9 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
           const qVal = parseNumericCell(extractExcelCellString(row.getCell(poQtyCol).value));
           if (qVal) poTtlQty = qVal;
         }
-        if (poCutCol !== -1) {
-          const cVal = parseNumericCell(extractExcelCellString(row.getCell(poCutCol).value));
-          if (cVal) poTtlCut = cVal;
+        if (poInputCol !== -1) {
+          const iVal = parseNumericCell(extractExcelCellString(row.getCell(poInputCol).value));
+          if (iVal) poTtlInput = iVal;
         }
         if (poOutCol !== -1) {
           const oVal = parseNumericCell(extractExcelCellString(row.getCell(poOutCol).value));
@@ -2032,9 +2034,6 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
           const pVal = parseNumericCell(extractExcelCellString(row.getCell(poPackCol).value));
           if (pVal) poTtlPack = pVal;
         }
-      } else if (c1Lower.includes('daywise date')) {
-        const dVal = parseNumericCell(extractExcelCellString(row.getCell(2).value));
-        if (dVal) daywiseTotalCut = dVal;
       } else if (
         poHeaderRow !== -1 &&
         dailyHeaderRow === -1 &&
@@ -2044,9 +2043,9 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
       ) {
         const qVal = parseNumericCell(extractExcelCellString(row.getCell(poQtyCol).value));
         if (qVal) poSumQty += qVal;
-        if (poCutCol !== -1) {
-          const cVal = parseNumericCell(extractExcelCellString(row.getCell(poCutCol).value));
-          if (cVal) poSumCut += cVal;
+        if (poInputCol !== -1) {
+          const iVal = parseNumericCell(extractExcelCellString(row.getCell(poInputCol).value));
+          if (iVal) poSumInput += iVal;
         }
         if (poOutCol !== -1) {
           const oVal = parseNumericCell(extractExcelCellString(row.getCell(poOutCol).value));
@@ -2059,22 +2058,21 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
       }
 
       if (dailyHeaderRow === -1) {
-        const foundCutCol = isMetricOnlyRole
-          ? -1
-          : cellTexts.findIndex((t) =>
-              /^(daily cutting|daily cut|cutting output|cutting qty|cut qty|total cut|ttl cut|cut till)$/.test(t)
-            );
         const foundInputCol = isMetricOnlyRole
           ? -1
-          : cellTexts.findIndex((t, idx) =>
-              idx !== foundCutCol &&
-              /^(cutting input|cut input|ttl input|total input|input qty|daily input)$/.test(t)
+          : cellTexts.findIndex(
+              (t) =>
+                !/\b(bal|balance|remain|remaining|left|due|short|excess|rate|percent|pct|status|target|plan|output|pack|packed|packing)\b/.test(
+                  t
+                ) &&
+                /^(cutting input|cut input|line input|sewing input|sew input|prod input|production input|fabric input|ttl input|total input|cum input|cumulative input|input till|input - till|input qty|input pcs|input total|input ttl|daily input|today input|input)$/.test(
+                  t
+                )
             );
         const foundPackCol = isOutputOnlyRole
           ? -1
           : cellTexts.findIndex(
               (t, idx) =>
-                idx !== foundCutCol &&
                 idx !== foundInputCol &&
                 !/\b(bal|balance|remain|remaining|left|due|short|excess|rate|percent|pct|status|target|plan)\b/.test(
                   t
@@ -2087,7 +2085,6 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
           ? -1
           : cellTexts.findIndex(
               (t, idx) =>
-                idx !== foundCutCol &&
                 idx !== foundInputCol &&
                 idx !== foundPackCol &&
                 !/\b(bal|balance|remain|remaining|left|due|short|excess|rate|percent|pct|status|target|plan|cut|cutting|pack|packing|packed)\b/.test(
@@ -2100,12 +2097,9 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
         const foundDateCol = cellTexts.findIndex(
           (t) => t === 'date' || t === 'date line' || t.startsWith('date ')
         );
-        if ((foundCutCol !== -1 || foundOutCol !== -1 || foundPackCol !== -1) && (foundDateCol !== -1 || r > 15)) {
+        if ((foundInputCol !== -1 || foundOutCol !== -1 || foundPackCol !== -1) && (foundDateCol !== -1 || r > 15)) {
           dailyHeaderRow = r;
-          cutColIdx = foundCutCol !== -1 ? foundCutCol + 1 : -1;
           dateColIdx = foundDateCol !== -1 ? foundDateCol + 1 : 1;
-          dailyHeaderIsCumulative =
-            foundCutCol !== -1 && /(ttl|total|till|cum)/.test(cellTexts[foundCutCol]);
           const foundTgtCol = cellTexts.findIndex((t) =>
             /^(daily target|per day target|target|target qty)$/.test(t)
           );
@@ -2113,7 +2107,10 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
 
           if (foundInputCol !== -1) {
             cutInputColIdx = foundInputCol + 1;
-            cutInputIsCumulative = /(ttl|total|till|cum)/.test(cellTexts[foundInputCol]);
+            cutInputIsCumulative =
+              syncMode === 'cumulative_pg' ||
+              (/(ttl|total|till|cum|finished)/.test(cellTexts[foundInputCol]) &&
+                !/(daily|today)/.test(cellTexts[foundInputCol]));
           }
 
           if (foundOutCol !== -1) {
@@ -2138,6 +2135,8 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
       (dailyHeaderRow !== -1 ||
         poHeaderRow !== -1 ||
         poTtlQty !== null ||
+        poTtlInput !== null ||
+        inputFromMeta !== null ||
         dailyTargetFromMeta !== null ||
         outputFromMeta !== null ||
         packFromMeta !== null);
@@ -2146,9 +2145,6 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
       handledSheetIds.add(ws.id);
       usedPgTabLayout = true;
 
-      let maxDailyCutDate = '';
-      let sumDailyCut = 0;
-      let latestDailyCutOnMaxDate = 0;
       let sumDailyInput = 0;
       let latestInputOnMaxDate = 0;
       let maxInputDate = '';
@@ -2164,7 +2160,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
       let latestTargetFromRows: number | null = null;
       let latestTargetDate = '';
 
-      if (dailyHeaderRow !== -1 && (cutColIdx !== -1 || outColIdx !== -1 || packColIdx !== -1)) {
+      if (dailyHeaderRow !== -1 && (cutInputColIdx !== -1 || outColIdx !== -1 || packColIdx !== -1)) {
         const nowProdIso = new Date().toISOString();
         const normTabLine = normalizeIdentifierString(lineFromMeta || '');
         const normTabStyle = normalizeIdentifierString(styleFromMeta || '');
@@ -2185,15 +2181,32 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
             }
           }
 
+          let rowInputStrict: number | null = null;
           if (!isMetricOnlyRole && cutInputColIdx !== -1) {
-            const inVal = parseNumericCell(extractExcelCellString(row.getCell(cutInputColIdx).value));
-            if (inVal !== null) {
+            const inStr = extractExcelCellString(row.getCell(cutInputColIdx).value);
+            const inParsed = parseStrictNumericCell(inStr);
+            if (inParsed.invalid && allValidationIssues.length < 60) {
+              allValidationIssues.push({
+                id: `VAL-${ws.name}-I-${r}`,
+                sheetLabel: ws.name,
+                role: sheetRole,
+                rowNumber: r,
+                columnName: 'Input Qty',
+                reason: 'invalid_number',
+                message: `Invalid Input numeric value "${inStr}".`,
+                rawSnippet: inStr.slice(0, 60),
+              });
+            }
+            if (inParsed.value !== null) {
+              rowInputStrict = inParsed.value;
               hasInputData = true;
-              sumDailyInput += inVal;
-              if (!maxInputDate || dateIso >= maxInputDate) {
-                latestInputOnMaxDate =
-                  dateIso > maxInputDate ? inVal : Math.max(latestInputOnMaxDate, inVal);
-                maxInputDate = dateIso;
+              if (inParsed.value > 0) {
+                sumDailyInput += inParsed.value;
+                if (!maxInputDate || dateIso >= maxInputDate) {
+                  latestInputOnMaxDate =
+                    dateIso > maxInputDate ? inParsed.value : Math.max(latestInputOnMaxDate, inParsed.value);
+                  maxInputDate = dateIso;
+                }
               }
             }
           }
@@ -2252,39 +2265,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
             }
           }
 
-          let rowCutStrict: number | null = null;
-          if (cutColIdx !== -1 && !isMetricOnlyRole) {
-            const cutStr = extractExcelCellString(row.getCell(cutColIdx).value);
-            const cutParsed = parseStrictNumericCell(cutStr);
-            if (cutParsed.invalid && allValidationIssues.length < 60) {
-              allValidationIssues.push({
-                id: `VAL-${ws.name}-C-${r}`,
-                sheetLabel: ws.name,
-                role: sheetRole,
-                rowNumber: r,
-                columnName: 'Cutting Qty',
-                reason: 'invalid_number',
-                message: `Invalid Cutting numeric value "${cutStr}".`,
-                rawSnippet: cutStr.slice(0, 60),
-              });
-            }
-            if (cutParsed.value !== null) {
-              rowCutStrict = cutParsed.value;
-              if (cutParsed.value > 0) {
-                sumDailyCut += cutParsed.value;
-                if (!maxDailyCutDate || dateIso >= maxDailyCutDate) {
-                  if (dateIso > maxDailyCutDate) {
-                    latestDailyCutOnMaxDate = cutParsed.value;
-                  } else {
-                    latestDailyCutOnMaxDate = Math.max(latestDailyCutOnMaxDate, cutParsed.value);
-                  }
-                  maxDailyCutDate = dateIso;
-                }
-              }
-            }
-          }
-
-          if (rowCutStrict !== null || rowOutStrict !== null || rowPackStrict !== null) {
+          if (rowInputStrict !== null || rowOutStrict !== null || rowPackStrict !== null) {
             const rowKey = buildProductionRowKey(dateIso, normTabLine, normTabStyle, '');
             const baseProd = {
               key: rowKey,
@@ -2294,7 +2275,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
               style: normTabStyle,
               po: '',
               pgNumber: pgNumber ?? '',
-              cuttingQty: rowCutStrict,
+              cuttingQty: rowInputStrict,
               outputQty: rowOutStrict,
               packingQty: rowPackStrict,
               updatedAtIso: nowProdIso,
@@ -2309,17 +2290,14 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
 
       const finalOrderQty = isMetricOnlyRole ? null : poTtlQty ?? (poSumQty > 0 ? poSumQty : null);
       const finalDailyTarget = isMetricOnlyRole ? null : latestTargetFromRows ?? dailyTargetFromMeta;
-      const finalCuttingQty = isMetricOnlyRole
-        ? 0
-        : dailyHeaderIsCumulative
-          ? Math.max(latestDailyCutOnMaxDate, poTtlCut ?? 0)
-          : Math.max(poTtlCut ?? 0, sumDailyCut, daywiseTotalCut ?? 0, poSumCut);
-      const finalInputQty =
-        !isMetricOnlyRole && hasInputData
+      const finalInputQty = isMetricOnlyRole
+        ? null
+        : hasInputData
           ? cutInputIsCumulative
-            ? latestInputOnMaxDate
-            : sumDailyInput
-          : null;
+            ? Math.max(latestInputOnMaxDate, poTtlInput ?? 0)
+            : Math.max(poTtlInput ?? 0, sumDailyInput, poSumInput)
+          : (poTtlInput ?? (poSumInput > 0 ? poSumInput : inputFromMeta));
+      const finalCuttingQty = finalInputQty ?? 0;
       const finalOutputQty = isPackingOnlyRole
         ? null
         : hasOutputData
@@ -2334,7 +2312,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
             ? Math.max(latestPackOnMaxDate, poTtlPack ?? 0)
             : Math.max(poTtlPack ?? 0, sumDailyPack, poSumPack)
           : poTtlPack ?? (poSumPack > 0 ? poSumPack : packFromMeta);
-      const latestDateIso = maxDailyCutDate || maxOutputDate || maxPackDate || topDateIso || referenceDateIso;
+      const latestDateIso = maxInputDate || maxOutputDate || maxPackDate || topDateIso || referenceDateIso;
 
       if (
         finalCuttingQty === 0 &&
@@ -2583,7 +2561,7 @@ export async function parseOnlineCuttingXlsxBuffer(params: {
       pgNumber: item.record.pgNumber,
       style: item.record.style,
       cuttingQty: item.qty,
-      remarks: note ? `Latest Total Cut (${item.dateIso}) · ${note}` : `Latest Total Cut (${item.dateIso})`,
+      remarks: note ? `Latest Total Input (${item.dateIso}) · ${note}` : `Latest Total Input (${item.dateIso})`,
       source: 'sheet',
     });
   }
@@ -2906,12 +2884,12 @@ export function splitCsvRawRecordSlices(
     const hasPoOrStyleOrLine =
       /\bpo\b|po no|po#|po number|purchase order|\bstyle\b|\bline\b|\bfloor\b|\bdate\b/.test(joined);
     const hasProdCol =
-      /cut|pack|packed|packing|output|sew|sewing|prod|production|finish|carton|ctn|poly|qty|pcs|total|ttl|factory|unit|date|line|floor|target|fo/.test(
+      /input|cut|pack|packed|packing|output|sew|sewing|prod|production|finish|carton|ctn|poly|qty|pcs|total|ttl|factory|unit|date|line|floor|target|fo/.test(
         joined
       ) || probeRows[i].some((c) => parseFlexibleSheetDate(c, new Date().getFullYear()) !== null);
     if (
       (hasPgHeader && hasProdCol) ||
-      (hasPoOrStyleOrLine && /\b(cut|cutting|output|sew|sewing|pack|packed|packing)\b/.test(joined))
+      (hasPoOrStyleOrLine && /\b(input|cut|cutting|output|sew|sewing|pack|packed|packing)\b/.test(joined))
     ) {
       headerIdx = i;
       break;
@@ -3155,6 +3133,21 @@ export function aggregateChunkDeltasToParsedResult(
       }
     }
 
+    let finalCut = 0;
+    let latestInputDate = options.referenceDateIso;
+    if (cur.cuttingByDate.size > 0) {
+      latestInputDate =
+        Array.from(cur.cuttingByDate.keys()).sort().pop() || options.referenceDateIso;
+      if (cur.cuttingCumulative) {
+        finalCut = cur.cuttingByDate.get(latestInputDate) ?? 0;
+      } else {
+        for (const q of cur.cuttingByDate.values()) finalCut += q;
+      }
+    }
+    if (finalInput === null && finalCut > 0) {
+      finalInput = finalCut;
+    }
+
     if (
       cur.orderQty !== null ||
       cur.dailyTargetQty !== null ||
@@ -3177,32 +3170,22 @@ export function aggregateChunkDeltasToParsedResult(
       });
     }
 
-    if (cur.cuttingByDate.size > 0) {
-      const latestDate =
-        Array.from(cur.cuttingByDate.keys()).sort().pop() || options.referenceDateIso;
-      let finalCut = 0;
-      if (cur.cuttingCumulative) {
-        finalCut = cur.cuttingByDate.get(latestDate) ?? 0;
-      } else {
-        for (const q of cur.cuttingByDate.values()) finalCut += q;
-      }
-      if (finalCut > 0) {
-        totalQty += finalCut;
-        entries.push({
-          id: `SHEET-${cur.primaryRecordId}-${latestDate}`,
-          dateIso: latestDate,
-          recordId: cur.primaryRecordId,
-          factory: cur.factory,
-          line: cur.line,
-          pgNumber: cur.pgNumber,
-          style: cur.style,
-          cuttingQty: finalCut,
-          remarks: joinedRemark
-            ? `Latest Total Cut (${latestDate}) · ${joinedRemark}`
-            : `Latest Total Cut (${latestDate})`,
-          source: 'sheet',
-        });
-      }
+    if (finalCut > 0) {
+      totalQty += finalCut;
+      entries.push({
+        id: `SHEET-${cur.primaryRecordId}-${latestInputDate}`,
+        dateIso: latestInputDate,
+        recordId: cur.primaryRecordId,
+        factory: cur.factory,
+        line: cur.line,
+        pgNumber: cur.pgNumber,
+        style: cur.style,
+        cuttingQty: finalCut,
+        remarks: joinedRemark
+          ? `Latest Total Input (${latestInputDate}) · ${joinedRemark}`
+          : `Latest Total Input (${latestInputDate})`,
+        source: 'sheet',
+      });
     }
   }
 
@@ -3526,7 +3509,7 @@ export async function runCuttingSheetSyncCore(params: {
       syncPatch: {
         lastCheckedAtIso: nowIso,
         lastStatus: 'Success',
-        lastMessage: `Checked at ${nowIso.slice(11, 16)} UTC — All linked sheets up to date (${cfg.lastMatchedCount} PGs, ${cfg.lastTotalQty.toLocaleString()} pcs cut${cfg.lastOutputMatchedCount ? `, ${cfg.lastOutputMatchedCount} PGs / ${(cfg.lastOutputTotalQty ?? 0).toLocaleString()} pcs output` : ''}${cfg.lastPackingMatchedCount ? `, ${cfg.lastPackingMatchedCount} PGs / ${(cfg.lastPackingTotalQty ?? 0).toLocaleString()} pcs packed` : ''}).`,
+        lastMessage: `Checked at ${nowIso.slice(11, 16)} UTC — All linked sheets up to date (${cfg.lastMatchedCount} PGs, ${cfg.lastTotalQty.toLocaleString()} pcs input${cfg.lastOutputMatchedCount ? `, ${cfg.lastOutputMatchedCount} PGs / ${(cfg.lastOutputTotalQty ?? 0).toLocaleString()} pcs output` : ''}${cfg.lastPackingMatchedCount ? `, ${cfg.lastPackingMatchedCount} PGs / ${(cfg.lastPackingTotalQty ?? 0).toLocaleString()} pcs packed` : ''}).`,
       },
     });
     return {
@@ -3707,7 +3690,7 @@ export async function runCuttingSheetSyncCore(params: {
             totalQty: facQty,
             message:
               facEntries.length > 0
-                ? `Latest PG cut: ${facEntries.length} PGs (${facQty.toLocaleString()} pcs)${facOutUpdates.length > 0 ? ` · Output: ${facOutUpdates.length} PGs (${facOutQty.toLocaleString()} pcs)` : ''}${facPackUpdates.length > 0 ? ` · Packed: ${facPackUpdates.length} PGs (${facPackQty.toLocaleString()} pcs)` : ''}`
+                ? `Latest PG input: ${facEntries.length} PGs (${facQty.toLocaleString()} pcs)${facOutUpdates.length > 0 ? ` · Output: ${facOutUpdates.length} PGs (${facOutQty.toLocaleString()} pcs)` : ''}${facPackUpdates.length > 0 ? ` · Packed: ${facPackUpdates.length} PGs (${facPackQty.toLocaleString()} pcs)` : ''}`
                 : facOutUpdates.length > 0
                   ? `Collected Output Qty for ${facOutUpdates.length} PG(s) (${facOutQty.toLocaleString()} pcs)`
                   : facPackUpdates.length > 0
@@ -3716,7 +3699,7 @@ export async function runCuttingSheetSyncCore(params: {
                       ? `Updated Order Qty & Target for ${facPgUpdatesCount} PG(s)`
                       : parsed.unmatchedCount > 0
                         ? `0 of ${parsed.unmatchedCount} PG# matched Master Plan`
-                        : 'No PG# cutting, output, packing, or order qty found yet',
+                        : 'No PG# input, output, packing, or order qty found yet',
           };
         }
       } else {
@@ -3763,7 +3746,7 @@ export async function runCuttingSheetSyncCore(params: {
                 totalQty: facQty,
                 message:
                   facEntries.length > 0
-                    ? `Latest PG cut: ${facEntries.length} PGs (${facQty.toLocaleString()} pcs)${facOutUpdates.length > 0 ? ` · Output: ${facOutUpdates.length} PGs` : ''}${facPackUpdates.length > 0 ? ` · Packed: ${facPackUpdates.length} PGs` : ''}`
+                    ? `Latest PG input: ${facEntries.length} PGs (${facQty.toLocaleString()} pcs)${facOutUpdates.length > 0 ? ` · Output: ${facOutUpdates.length} PGs` : ''}${facPackUpdates.length > 0 ? ` · Packed: ${facPackUpdates.length} PGs` : ''}`
                     : facOutUpdates.length > 0
                       ? `Collected Output Qty: ${facOutUpdates.length} PGs (${facOutQty.toLocaleString()} pcs)`
                       : `Collected Packing Qty: ${facPackUpdates.length} PGs (${facPackQty.toLocaleString()} pcs)`,
@@ -3827,7 +3810,7 @@ export async function runCuttingSheetSyncCore(params: {
   if (syncedEntries.length > 0 || recordUpdates.length > 0) {
     const parts: string[] = [];
     if (syncedEntries.length > 0) {
-      parts.push(`${syncedEntries.length} PG latest cutting totals (${batchQty.toLocaleString()} pcs)`);
+      parts.push(`${syncedEntries.length} PG latest input totals (${batchQty.toLocaleString()} pcs)`);
     }
     if (outputUpdatesCount > 0) {
       parts.push(`Output Qty for ${outputUpdatesCount} PG(s) (${outputBatchQty.toLocaleString()} pcs)`);
@@ -3835,8 +3818,8 @@ export async function runCuttingSheetSyncCore(params: {
     if (packingUpdatesCount > 0) {
       parts.push(`Packing Qty for ${packingUpdatesCount} PG(s) (${packingBatchQty.toLocaleString()} pcs)`);
     }
-    if (cuttingInputUpdatesCount > 0) {
-      parts.push(`Cutting Input (${cuttingInputUpdatesCount} PGs)`);
+    if (cuttingInputUpdatesCount > 0 && syncedEntries.length === 0) {
+      parts.push(`Input Qty (${cuttingInputUpdatesCount} PGs)`);
     }
     const orderOrTargetCount = recordUpdates.filter(
       (u) => u.plannedQty !== null || u.dailyTargetQty !== null || Boolean(u.sheetRemark) || u.foFullQtyReleased
@@ -3850,7 +3833,7 @@ export async function runCuttingSheetSyncCore(params: {
   } else if (totalUnmatched > 0) {
     summaryMsg = `Connected to sheet, but 0 of ${totalUnmatched} PG# rows matched Master Plan (${allSamples.slice(0, 3).join(', ')}).`;
   } else {
-    summaryMsg = 'Connected to sheet, but no PG# cutting, output, packing, or order qty rows were found yet.';
+    summaryMsg = 'Connected to sheet, but no PG# input, output, packing, or order qty rows were found yet.';
   }
   if (sourceErrors.length > 0) {
     summaryMsg += ` Errors: ${sourceErrors.join(' | ')}`;
@@ -4021,12 +4004,12 @@ export async function importCuttingFileBufferCore(params: {
     ).length;
 
     const summaryMsg = hasAnyUpdate
-      ? `Uploaded "${params.fileName}" for ${factoryLabel}: latest cutting totals for ${parsed.entries.length} PG(s) (${batchQty.toLocaleString()} pcs), filled Order Qty (${orderQtyUpdatedCount} PGs), Output Qty (${outputUpdatedCount} PGs), Packing Qty (${packingUpdatedCount} PGs), Daily Target (${targetUpdatedCount} PGs)${releasedUpdatedCount > 0 ? `, Full Qty Released (${releasedUpdatedCount} PGs)` : ''}. Other factories preserved.${
+      ? `Uploaded "${params.fileName}" for ${factoryLabel}: latest input totals for ${parsed.entries.length} PG(s) (${batchQty.toLocaleString()} pcs), filled Order Qty (${orderQtyUpdatedCount} PGs), Output Qty (${outputUpdatedCount} PGs), Packing Qty (${packingUpdatedCount} PGs), Daily Target (${targetUpdatedCount} PGs)${releasedUpdatedCount > 0 ? `, Full Qty Released (${releasedUpdatedCount} PGs)` : ''}. Other factories preserved.${
           parsed.unmatchedCount > 0 ? ` ${parsed.unmatchedCount} PG#/tab(s) not in Master Plan.` : ''
         }`
       : parsed.unmatchedCount > 0
         ? `Uploaded "${params.fileName}", but 0 of ${parsed.unmatchedCount} PG# items matched current Master Plan (${parsed.sampleUnmatched.slice(0, 3).join(', ')}). Existing data kept unchanged.`
-        : `Uploaded "${params.fileName}", but no PG# order qty, cutting, output, or packing rows were found. Existing data kept unchanged.`;
+        : `Uploaded "${params.fileName}", but no PG# order qty, input, output, or packing rows were found. Existing data kept unchanged.`;
 
     const logEntry: CuttingSheetSyncLog = {
       id: `CUPL-${Date.now().toString(36).toUpperCase()}`,

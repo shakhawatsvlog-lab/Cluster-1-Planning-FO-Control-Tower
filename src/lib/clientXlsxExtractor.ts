@@ -86,10 +86,10 @@ function findHeaderRowIndex(matrix: string[][]): number {
       joined
     );
     const hasProd =
-      /cut|pack|packed|packing|output|sew|sewing|prod|production|finish|carton|ctn|poly|qty|pcs|total|ttl|factory|unit|date|line|floor|target|fo/.test(
+      /input|cut|pack|packed|packing|output|sew|sewing|prod|production|finish|carton|ctn|poly|qty|pcs|total|ttl|factory|unit|date|line|floor|target|fo/.test(
         joined
       );
-    if ((hasPg && hasProd) || (hasId && /\b(cut|cutting|output|sew|sewing|pack|packed|packing)\b/.test(joined))) {
+    if ((hasPg && hasProd) || (hasId && /\b(input|cut|cutting|output|sew|sewing|pack|packed|packing)\b/.test(joined))) {
       return i;
     }
   }
@@ -196,6 +196,7 @@ export function extractXlsxBufferToCsvBatches(
     let lineFromMeta = '';
     let styleFromMeta = '';
     let dailyTargetFromMeta = '';
+    let inputFromMeta = '';
     let outputFromMeta = '';
     let packFromMeta = '';
     let remarkFromMeta = '';
@@ -210,6 +211,11 @@ export function extractXlsxBufferToCsvBatches(
       else if (k === 'des' || k === 'style') styleFromMeta = v;
       else if (/per\s*day\s*target|daily\s*target|target\s*\/?\s*day/.test(k) && v) {
         dailyTargetFromMeta = v;
+      } else if (
+        /^(input|input\s*qty|cutting\s*input|cut\s*input|line\s*input|sewing\s*input|sew\s*input|ttl\s*input|total\s*input|input\s*till)$/.test(k) &&
+        v
+      ) {
+        inputFromMeta = v;
       } else if (/^(output|output\s*qty|sewing\s*output|sew\s*output|ttl\s*output|total\s*output)$/.test(k) && v) {
         outputFromMeta = v;
       } else if (/^(packing|packed|packing\s*qty|packed\s*qty|ttl\s*pack|total\s*pack)$/.test(k) && v) {
@@ -228,18 +234,58 @@ export function extractXlsxBufferToCsvBatches(
       }
     }
 
+    // Also scan PO table (Qty, Input - till, Output - till, Pack - till) inside PG tab
+    let poHeaderIdx = -1;
+    let poQtyCol = -1;
+    let poInputCol = -1;
+    let poOutCol = -1;
+    let poPackCol = -1;
+    let poTtlQty = '';
+    let poTtlInput = '';
+    let poTtlOutput = '';
+    let poTtlPack = '';
+    for (let r = 0; r < Math.min(25, matrix.length); r++) {
+      const normCells = matrix[r].map(normalizeHeaderToken);
+      const c0 = normCells[0] || '';
+      if (poHeaderIdx === -1) {
+        if (normCells.includes('date')) continue;
+        const qCol = normCells.findIndex((t) => t === 'qty' || t === 'order qty' || t === 'po qty');
+        const iCol = normCells.findIndex((t) =>
+          /^(input till|input - till|ttl input|total input|input qty|cutting input|cut input|line input|sewing input|sew input|input)$/.test(
+            t
+          )
+        );
+        const oCol = normCells.findIndex((t) =>
+          /^(output till|output - till|ttl output|total output|output qty|sewing output|sew output|output)$/.test(t)
+        );
+        const pCol = normCells.findIndex((t) =>
+          /^(pack till|pack - till|ttl pack|total pack|packing qty|packed qty|packing|packed)$/.test(t)
+        );
+        if (qCol !== -1 && (normCells.includes('po') || normCells.includes('color') || iCol !== -1 || oCol !== -1 || pCol !== -1)) {
+          poHeaderIdx = r;
+          poQtyCol = qCol;
+          poInputCol = iCol;
+          poOutCol = oCol;
+          poPackCol = pCol;
+        }
+      } else if (c0.includes('po data ttl')) {
+        if (poQtyCol !== -1 && matrix[r][poQtyCol]) poTtlQty = matrix[r][poQtyCol];
+        if (poInputCol !== -1 && matrix[r][poInputCol]) poTtlInput = matrix[r][poInputCol];
+        if (poOutCol !== -1 && matrix[r][poOutCol]) poTtlOutput = matrix[r][poOutCol];
+        if (poPackCol !== -1 && matrix[r][poPackCol]) poTtlPack = matrix[r][poPackCol];
+        break;
+      }
+    }
+
     const pgTabNumber = pgFromMeta ?? normalizePgToken(name);
-    if (
-      pgTabNumber &&
-      (pgFromMeta || dailyTargetFromMeta || outputFromMeta || packFromMeta)
-    ) {
-      // Find sub-table header row inside PG tab (typically below metadata rows)
+    if (pgTabNumber) {
+      // Find daily/metric sub-table header row inside PG tab (typically below metadata rows)
       let subHeaderIdx = -1;
-      for (let i = 0; i < Math.min(18, matrix.length); i++) {
+      for (let i = 0; i < Math.min(24, matrix.length); i++) {
         const joined = matrix[i].map(normalizeHeaderToken).join(' | ');
         if (
           /\bdate\b/.test(joined) &&
-          /\b(cut|cutting|output|sew|sewing|pack|packed|packing|qty|pcs)\b/.test(joined)
+          /\b(input|cut|cutting|output|sew|sewing|pack|packed|packing|qty|pcs)\b/.test(joined)
         ) {
           subHeaderIdx = i;
           break;
@@ -247,29 +293,47 @@ export function extractXlsxBufferToCsvBatches(
       }
       if (subHeaderIdx !== -1 && subHeaderIdx + 1 < matrix.length) {
         const subHeader = matrix[subHeaderIdx];
+        const normSubHeader = subHeader.map(normalizeHeaderToken);
+        const hasPgInSub = normSubHeader.some((h) => ['pg', 'pg#', 'pg no', 'pg number'].includes(h));
+        const hasOrderQtyInSub = normSubHeader.some((h) =>
+          /order qty|planned qty|po qty/.test(h)
+        );
         const injectedHeader = [
           ...(tabFactory ? ['Factory'] : []),
-          'PG#',
+          ...(!hasPgInSub ? ['PG#'] : []),
           'Line',
           'Style',
+          ...(!hasOrderQtyInSub && poTtlQty ? ['Order Qty'] : []),
           ...subHeader,
         ];
         const injectedRows = matrix.slice(subHeaderIdx + 1).map((r) => [
           ...(tabFactory ? [tabFactory] : []),
-          pgTabNumber,
+          ...(!hasPgInSub ? [pgTabNumber] : []),
           lineFromMeta,
           styleFromMeta,
+          ...(!hasOrderQtyInSub && poTtlQty ? [poTtlQty] : []),
           ...r,
         ]);
         pushMatrixInChunks(injectedHeader, injectedRows);
-      } else {
+        continue;
+      } else if (
+        pgFromMeta ||
+        dailyTargetFromMeta ||
+        inputFromMeta ||
+        outputFromMeta ||
+        packFromMeta ||
+        poTtlQty ||
+        poTtlInput
+      ) {
         const header = [
           'Date',
           ...(tabFactory ? ['Factory'] : []),
           'PG#',
           'Line',
           'Style',
+          'Order Qty',
           'Daily Target',
+          'Input Qty',
           'Output Qty',
           'Packing Qty',
           'Remarks',
@@ -280,14 +344,16 @@ export function extractXlsxBufferToCsvBatches(
           pgTabNumber,
           lineFromMeta,
           styleFromMeta,
+          poTtlQty,
           dailyTargetFromMeta,
-          outputFromMeta,
-          packFromMeta,
+          poTtlInput || inputFromMeta,
+          poTtlOutput || outputFromMeta,
+          poTtlPack || packFromMeta,
           remarkFromMeta,
         ];
         pushMatrixInChunks(header, [row]);
+        continue;
       }
-      continue;
     }
 
     const headerIdx = findHeaderRowIndex(matrix);
@@ -296,13 +362,22 @@ export function extractXlsxBufferToCsvBatches(
     const hasFactoryCol = normHeaders.some((h) =>
       ['factory', 'unit', 'plant', 'fac', 'factory name'].includes(h)
     );
+    const hasPgCol = normHeaders.some((h) => ['pg', 'pg#', 'pg no', 'pg number'].includes(h));
     const dataRows = matrix.slice(headerIdx + 1);
     if (dataRows.length === 0) continue;
 
-    if (!hasFactoryCol && tabFactory) {
+    const prependCols: string[] = [];
+    if (!hasFactoryCol && tabFactory) prependCols.push('Factory');
+    if (!hasPgCol && pgTabNumber) prependCols.push('PG#');
+
+    if (prependCols.length > 0) {
       pushMatrixInChunks(
-        ['Factory', ...rawHeader],
-        dataRows.map((r) => [tabFactory, ...r])
+        [...prependCols, ...rawHeader],
+        dataRows.map((r) => [
+          ...(!hasFactoryCol && tabFactory ? [tabFactory] : []),
+          ...(!hasPgCol && pgTabNumber ? [pgTabNumber] : []),
+          ...r,
+        ])
       );
     } else {
       pushMatrixInChunks(rawHeader, dataRows);

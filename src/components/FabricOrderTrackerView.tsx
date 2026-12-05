@@ -52,11 +52,11 @@ export function FabricOrderTrackerView({
             Fabric Order Tracker ({records.length} Line-Wise Allocations)
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Cutting Finished Qty auto-syncs from Daily Cutting Entry ·{' '}
+            Input Qty auto-syncs from Online Sheet / Daily Input Entry ·{' '}
             <span className="font-mono font-semibold text-amber-700">{pendingQtyCount}</span>{' '}
             Order Qty Pending ·{' '}
             <span className="font-mono font-semibold text-red-700">{cuttingAlertCount}</span>{' '}
-            Cutting &le; 10D ·{' '}
+            Input &le; 10D ·{' '}
             <span className="font-mono font-semibold text-slate-900">{foNeededCount}</span> FO
             Required
           </p>
@@ -73,9 +73,9 @@ export function FabricOrderTrackerView({
               <th className="py-2.5 px-3 whitespace-nowrap">Order Status</th>
               <th className="py-2.5 px-3 text-right whitespace-nowrap">Order Qty</th>
               <th className="py-2.5 px-3 text-right whitespace-nowrap">FO Issue Qty</th>
-              <th className="py-2.5 px-3 text-right whitespace-nowrap">Cutting Finished</th>
+              <th className="py-2.5 px-3 text-right whitespace-nowrap">Input Qty</th>
               <th className="py-2.5 px-3 text-right whitespace-nowrap">Daily Target</th>
-              <th className="py-2.5 px-3 text-right whitespace-nowrap">Cut Left</th>
+              <th className="py-2.5 px-3 text-right whitespace-nowrap">Input Left</th>
               <th className="py-2.5 px-3 whitespace-nowrap">End Date (Edit)</th>
               <th className="py-2.5 px-3 whitespace-nowrap">Trigger (End-10D)</th>
               <th className="py-2.5 px-3 whitespace-nowrap">FO Number</th>
