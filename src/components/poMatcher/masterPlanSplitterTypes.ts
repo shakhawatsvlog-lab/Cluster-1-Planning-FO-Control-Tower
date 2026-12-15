@@ -31,6 +31,45 @@ export interface SplitValidationChecks {
   noRowOrColShifted: boolean;
   formulasAndFormattingUnchanged: boolean;
   calcChainConsistent: boolean;
+  printSetupConfigured: boolean;
+  printAreaValid: boolean;
+  fileNameValid: boolean;
+  planStartsAtA10: boolean;
+}
+
+export interface PrintSetupSheetSummary {
+  sheetName: string;
+  fitToPage: boolean;
+  fitToWidth: number;
+  fitToHeight: number;
+  orientation: string;
+  paperSizeCode: string;
+  paperSizeLabel: string;
+  horizontalCentered: boolean;
+  printArea: string;
+  printTitles: string | null;
+}
+
+export interface WorkbookDateCandidate {
+  dateIso: string; // YYYY-MM-DD
+  formatted: string; // DD-MMM-YYYY
+  label: string;
+  sourceRef: string;
+}
+
+export interface WorkbookDateInspectionResult {
+  status: 'detected' | 'needs_confirmation';
+  detectedDateIso: string | null;
+  detectedDateFormatted: string | null;
+  sourceHint: string | null;
+  candidateDates: WorkbookDateCandidate[];
+  reason: string | null;
+}
+
+export interface MasterPlanSplitOptions {
+  confirmedDateIso: string;
+  dateSourceHint?: string;
+  paperSizeMode?: 'A3' | 'preserve';
 }
 
 export interface PreviewCellItem {
@@ -55,7 +94,10 @@ export interface FactorySplitResult {
   preservedMergesCount: number;
   preservedFormulasCount: number;
   globalHeaderRows: number[];
+  originalRowRange: { startRow: number; endRow: number } | null;
   factoryRowRange: { startRow: number; endRow: number } | null;
+  relocatedStartCell: string;
+  printSetup: PrintSetupSheetSummary[];
   previewRows: Array<{
     rowNumber: number;
     cells: Record<number, PreviewCellItem>;
@@ -68,6 +110,9 @@ export interface FactorySplitResult {
 export interface MasterPlanSplitBundle {
   sourceFileName: string;
   sourceByteLength: number;
+  planDateIso: string;
+  planDateFormatted: string;
+  dateSourceHint: string;
   planSheets: SplitterSheetAnalysis[];
   otherSheets: string[];
   globalLimitations: string[];
