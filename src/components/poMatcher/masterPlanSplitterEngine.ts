@@ -511,12 +511,132 @@ function upsertXmlAttrs(
     .join(' ');
 }
 
+function stripUtf8Bom(xml: string): string {
+  return xml.charCodeAt(0) === 0xfeff ? xml.slice(1) : xml;
+}
+
+function listDirectChildElements(
+  xml: string,
+  containerTagName: string
+): {
+  bodyStart: number;
+  bodyEnd: number;
+  children: Array<XmlElementSlice & { tagName: string }>;
+} | null {
+  const openPrefix = `<${containerTagName}`;
+  let openIdx = -1;
+  let searchFrom = 0;
+  while (searchFrom < xml.length) {
+    const idx = xml.indexOf(openPrefix, searchFrom);
+    if (idx < 0) return null;
+    const after = xml[idx + openPrefix.length];
+    if (
+      after === ' ' ||
+      after === '\t' ||
+      after === '\r' ||
+      after === '\n' ||
+      after === '>' ||
+      after === '/'
+    ) {
+      openIdx = idx;
+      break;
+    }
+    searchFrom = idx + openPrefix.length;
+  }
+  if (openIdx < 0) return null;
+
+  const { gtIndex, selfClosing } = findTagEnd(xml, openIdx);
+  if (gtIndex < 0) return null;
+  const bodyStart = gtIndex + 1;
+  if (selfClosing) {
+    return { bodyStart, bodyEnd: bodyStart, children: [] };
+  }
+
+  const closeContainerToken = `</${containerTagName}>`;
+  const children: Array<XmlElementSlice & { tagName: string }> = [];
+  let pos = bodyStart;
+  let bodyEnd = xml.length;
+
+  while (pos < xml.length) {
+    const lt = xml.indexOf('<', pos);
+    if (lt < 0) break;
+
+    if (xml.startsWith('<!--', lt)) {
+      const endComment = xml.indexOf('-->', lt + 4);
+      pos = endComment >= 0 ? endComment + 3 : xml.length;
+      continue;
+    }
+    if (xml.startsWith('<?', lt)) {
+      const endPi = xml.indexOf('?>', lt + 2);
+      pos = endPi >= 0 ? endPi + 2 : xml.length;
+      continue;
+    }
+    if (xml.startsWith('<![CDATA[', lt)) {
+      const endCdata = xml.indexOf(']]>', lt + 9);
+      pos = endCdata >= 0 ? endCdata + 3 : xml.length;
+      continue;
+    }
+    if (xml.startsWith(closeContainerToken, lt)) {
+      bodyEnd = lt;
+      break;
+    }
+    if (xml[lt + 1] === '/') {
+      const gt = xml.indexOf('>', lt + 2);
+      pos = gt >= 0 ? gt + 1 : xml.length;
+      continue;
+    }
+
+    const nameMatch = /^<([A-Za-z0-9_:\-]+)/.exec(xml.slice(lt, lt + 96));
+    if (!nameMatch) {
+      pos = lt + 1;
+      continue;
+    }
+    const tagName = nameMatch[1];
+    const el = findNextElement(xml, tagName, lt);
+    if (!el || el.start !== lt) {
+      pos = lt + 1;
+      continue;
+    }
+    children.push({ ...el, tagName });
+    pos = el.end;
+  }
+
+  return { bodyStart, bodyEnd, children };
+}
+
+function findDirectChildElement(
+  xml: string,
+  containerTagName: string,
+  targetTagName: string
+): (XmlElementSlice & { tagName: string }) | null {
+  const parsed = listDirectChildElements(xml, containerTagName);
+  if (!parsed) return null;
+  return parsed.children.find((c) => c.tagName === targetTagName) || null;
+}
+
+function shiftRangeListToken(rawRef: string, dRow: number, dCol: number): string {
+  if (!rawRef || (dRow === 0 && dCol === 0)) return rawRef;
+  return rawRef
+    .trim()
+    .split(/\s+/)
+    .map((token) => {
+      const clean = token.replace(/\$/g, '');
+      const parsed = parseRangeRef(clean);
+      if (!parsed) return token;
+      const nSr = Math.max(1, parsed.sr + dRow);
+      const nSc = Math.max(1, parsed.sc + dCol);
+      const nEr = Math.max(nSr, parsed.er + dRow);
+      const nEc = Math.max(nSc, parsed.ec + dCol);
+      return parsed.sr === parsed.er && parsed.sc === parsed.ec
+        ? `${numberToColLetters(nSc)}${nSr}`
+        : `${numberToColLetters(nSc)}${nSr}:${numberToColLetters(nEc)}${nEr}`;
+    })
+    .join(' ');
+}
+
 function stripRowStyleAttrs(attrsRaw: string): string {
-  // Keep row height, position, hidden, outlineLevel, etc.; strip row-level s="..." and customFormat="..."
-  return attrsRaw
-    .replace(/\s+s\s*=\s*(?:"[^"]*"|'[^']*')/g, '')
-    .replace(/\s+customFormat\s*=\s*(?:"[^"]*"|'[^']*')/g, '')
-    .trim();
+  // Keep row height, position, hidden, outlineLevel, etc.; strip row-level s, customFormat & spans
+  return upsertXmlAttrs(attrsRaw, { s: null, customFormat: null, spans: null });
 }
 
 function extractSharedStrings(sstXml: string | null): string[] {
@@ -595,24 +715,29 @@ interface ParsedWorksheetModel {
 }
 
 function parseWorksheetXmlModel(
-  sheetXml: string,
+  rawSheetXml: string,
   sharedStrings: string[]
 ): ParsedWorksheetModel {
-  const sheetDataSlice = findNextElement(sheetXml, 'sheetData', 0);
-  const mergeCellsSlice = findNextElement(sheetXml, 'mergeCells', 0);
-  const hyperlinksSlice = findNextElement(sheetXml, 'hyperlinks', 0);
+  const sheetXml = stripUtf8Bom(rawSheetXml);
+  const direct = listDirectChildElements(sheetXml, 'worksheet');
+  const findTop = (tag: string): XmlElementSlice | null =>
+    direct ? direct.children.find((c) => c.tagName === tag) || null : findNextElement(sheetXml, tag, 0);
 
-  const colsSlice = findNextElement(sheetXml, 'cols', 0);
-  const sheetViewsSlice = findNextElement(sheetXml, 'sheetViews', 0);
-  const sheetFormatPrSlice = findNextElement(sheetXml, 'sheetFormatPr', 0);
-  const pageMarginsSlice = findNextElement(sheetXml, 'pageMargins', 0);
-  const pageSetupSlice = findNextElement(sheetXml, 'pageSetup', 0);
-  const dimensionSlice = findNextElement(sheetXml, 'dimension', 0);
+  const sheetDataSlice = findTop('sheetData');
+  const mergeCellsSlice = findTop('mergeCells');
+  const hyperlinksSlice = findTop('hyperlinks');
+
+  const colsSlice = findTop('cols');
+  const sheetViewsSlice = findTop('sheetViews');
+  const sheetFormatPrSlice = findTop('sheetFormatPr');
+  const pageMarginsSlice = findTop('pageMargins');
+  const pageSetupSlice = findTop('pageSetup');
+  const dimensionSlice = findTop('dimension');
 
   const hasDrawings =
-    findNextElement(sheetXml, 'drawing', 0) !== null ||
-    findNextElement(sheetXml, 'legacyDrawing', 0) !== null;
-  const hasConditionalFormatting = findNextElement(sheetXml, 'conditionalFormatting', 0) !== null;
+    findTop('drawing') !== null ||
+    findTop('legacyDrawing') !== null;
+  const hasConditionalFormatting = findTop('conditionalFormatting') !== null;
 
   const merges: ParsedWorksheetModel['merges'] = [];
   if (mergeCellsSlice && !mergeCellsSlice.selfClosing) {
@@ -1065,29 +1190,59 @@ function collectSharedFormulaMasters(model: ParsedWorksheetModel): Map<string, S
 function relocateCellXml(
   cellRawXml: string,
   newRef: string,
-  newFormulaText: string | null
+  newFormulaText: string | null,
+  options?: {
+    stripSharedAttrs?: boolean;
+    dropFormula?: boolean;
+    dRow?: number;
+    dCol?: number;
+  }
 ): string {
   const { gtIndex, selfClosing } = findTagEnd(cellRawXml, 0);
   if (gtIndex < 0) return cellRawXml;
   const rawAttrs = cellRawXml
     .slice(2, selfClosing ? gtIndex - 1 : gtIndex)
     .trim();
-  const nextAttrs = upsertXmlAttrs(rawAttrs, { r: newRef });
+  const attrUpdates: Record<string, string | null> = { r: newRef };
+  if (options?.dropFormula) {
+    attrUpdates.cm = null;
+    attrUpdates.vm = null;
+  }
+  const nextAttrs = upsertXmlAttrs(rawAttrs, attrUpdates);
   if (selfClosing) {
     return `<c ${nextAttrs}/>`;
   }
-  const inner = cellRawXml.slice(gtIndex + 1, cellRawXml.lastIndexOf('</c>'));
+  const closeIdx = cellRawXml.lastIndexOf('</c>');
+  const inner = cellRawXml.slice(gtIndex + 1, closeIdx >= 0 ? closeIdx : cellRawXml.length);
   let nextInner = inner;
-  if (newFormulaText !== null) {
-    const fSlice = findNextElement(inner, 'f', 0);
-    if (fSlice) {
-      nextInner =
-        inner.slice(0, fSlice.start) +
-        `<f>${escapeXmlText(newFormulaText)}</f>` +
-        inner.slice(fSlice.end);
+  const fSlice = findNextElement(inner, 'f', 0);
+
+  if (options?.dropFormula && fSlice) {
+    nextInner = inner.slice(0, fSlice.start) + inner.slice(fSlice.end);
+  } else if (newFormulaText !== null && fSlice) {
+    const fAttrs = parseXmlAttrs(fSlice.attrsRaw);
+    const isShared = fAttrs.t === 'shared';
+    const dRow = options?.dRow ?? 0;
+    const dCol = options?.dCol ?? 0;
+    const fAttrUpdates: Record<string, string | null> = {};
+
+    if (isShared || options?.stripSharedAttrs) {
+      fAttrUpdates.t = null;
+      fAttrUpdates.ref = null;
+      fAttrUpdates.si = null;
+    } else if (fAttrs.ref && (dRow !== 0 || dCol !== 0)) {
+      fAttrUpdates.ref = shiftRangeListToken(fAttrs.ref, dRow, dCol);
     }
+
+    const nextFAttrs = upsertXmlAttrs(fSlice.attrsRaw, fAttrUpdates);
+    const fOpen = nextFAttrs ? `<f ${nextFAttrs}>` : '<f>';
+    nextInner =
+      inner.slice(0, fSlice.start) +
+      `${fOpen}${escapeXmlText(newFormulaText)}</f>` +
+      inner.slice(fSlice.end);
   }
-  return `<c ${nextAttrs}>${nextInner}</c>`;
+
+  return nextInner ? `<c ${nextAttrs}>${nextInner}</c>` : `<c ${nextAttrs}/>`;
 }
 
 function shiftSpansAttr(spans: string | undefined, dCol: number): string | null {
@@ -1143,6 +1298,8 @@ interface SheetRewriteOutcome {
   rewrittenXml: string;
   clearedCellRefs: Set<string>;
   relocatedCellRefsMap: Map<string, string>; // oldRef -> newRef (for kept + moved cells)
+  keptHyperlinkRIds: Set<string>;
+  removedTableRIds: Set<string>;
   srcBounds: { minRow: number; maxRow: number; minCol: number; maxCol: number } | null;
   relocatedBounds: { minRow: number; maxRow: number; minCol: number; maxCol: number } | null;
   dRow: number;
@@ -1203,17 +1360,21 @@ function rewriteWorksheetForFactory(
     classification.getOwner(r, c) === targetFactory;
 
   const sharedMasters = collectSharedFormulaMasters(model);
+  // On any rewritten sheet, always materialize shared formulas whose group is cleared or moved
+  // (or whose shared range spans cleared/moved rows) so no partial/stale shared master survives.
   const siNeedsMaterialize = new Set<string>();
   for (const row of model.rows) {
     for (const cell of row.cells) {
       if (!cell.hasFormula) continue;
       const fAttrs = parseXmlAttrs(cell.formulaAttrsRaw);
       if (fAttrs.t === 'shared' && fAttrs.si !== undefined) {
-        if (
-          !keepGlobalCell(cell.row, cell.col) ||
-          (dRow !== 0 || dCol !== 0)
-        ) {
+        if (!keepGlobalCell(cell.row, cell.col) || dRow !== 0 || dCol !== 0) {
           siNeedsMaterialize.add(fAttrs.si);
+        } else if (fAttrs.ref) {
+          const parsedSharedRef = parseRangeRef(fAttrs.ref);
+          if (parsedSharedRef && parsedSharedRef.er >= TARGET_FACTORY_START_ROW) {
+            siNeedsMaterialize.add(fAttrs.si);
+          }
         }
       }
     }
@@ -1221,6 +1382,8 @@ function rewriteWorksheetForFactory(
 
   const clearedCellRefs = new Set<string>();
   const relocatedCellRefsMap = new Map<string, string>();
+  const keptHyperlinkRIds = new Set<string>();
+  const removedTableRIds = new Set<string>();
   let preservedCellsCount = 0;
   let clearedCellsCount = 0;
   let preservedFormulasCount = 0;
@@ -1236,7 +1399,9 @@ function rewriteWorksheetForFactory(
   for (const row of model.rows) {
     // A. Global Header Rows strictly above A10 (Rows 1..9)
     if (row.rowNumber < TARGET_FACTORY_START_ROW) {
-      const globalCellsInRow = row.cells.filter((c) => keepGlobalCell(c.row, c.col));
+      const globalCellsInRow = row.cells
+        .filter((c) => keepGlobalCell(c.row, c.col))
+        .sort((a, b) => a.col - b.col);
       const hasGlobalMergeTouch = model.merges.some(
         (m) =>
           m.sr <= row.rowNumber &&
@@ -1249,18 +1414,25 @@ function rewriteWorksheetForFactory(
         keptGlobalMaxRow = Math.max(keptGlobalMaxRow, row.rowNumber);
         outputMaxRow = Math.max(outputMaxRow, row.rowNumber);
         const cellXmlList: string[] = [];
+        const seenCols = new Set<number>();
 
         for (const cell of globalCellsInRow) {
+          if (seenCols.has(cell.col)) continue;
+          seenCols.add(cell.col);
           preservedCellsCount++;
           relocatedCellRefsMap.set(cell.ref, cell.ref);
           outputMaxCol = Math.max(outputMaxCol, cell.col);
 
           let outCellXml = cell.rawXml;
-          let effectiveFormula = cell.formulaText;
           if (cell.hasFormula) {
             preservedFormulasCount++;
+            let effectiveFormula = cell.formulaText;
             const fAttrs = parseXmlAttrs(cell.formulaAttrsRaw);
-            if (fAttrs.t === 'shared' && fAttrs.si !== undefined && siNeedsMaterialize.has(fAttrs.si)) {
+            const isShared = fAttrs.t === 'shared';
+            const shouldMaterialize =
+              isShared && fAttrs.si !== undefined && siNeedsMaterialize.has(fAttrs.si);
+
+            if (shouldMaterialize) {
               const master = sharedMasters.get(fAttrs.si);
               if (master) {
                 effectiveFormula = shiftExcelFormula(
@@ -1269,10 +1441,15 @@ function rewriteWorksheetForFactory(
                   cell.col - master.masterCol
                 );
                 materializedSharedFormulasCount++;
+              } else if (!effectiveFormula) {
+                outCellXml = relocateCellXml(cell.rawXml, cell.ref, null, { dropFormula: true });
+                cellXmlList.push(outCellXml);
+                continue;
               }
             }
+
             if (effectiveFormula && hasFactoryBlock) {
-              const shiftedFormula = relocateFormulaRefsForMovedBlock(effectiveFormula, {
+              effectiveFormula = relocateFormulaRefsForMovedBlock(effectiveFormula, {
                 srcMinRow,
                 srcMaxRow,
                 srcMinCol,
@@ -1280,23 +1457,29 @@ function rewriteWorksheetForFactory(
                 dRow,
                 dCol,
               });
-              if (shiftedFormula !== cell.formulaText) {
-                outCellXml = relocateCellXml(cell.rawXml, cell.ref, shiftedFormula);
-              }
-              effectiveFormula = shiftedFormula;
+            }
+
+            if (shouldMaterialize || (effectiveFormula && effectiveFormula !== cell.formulaText)) {
+              outCellXml = relocateCellXml(cell.rawXml, cell.ref, effectiveFormula, {
+                stripSharedAttrs: shouldMaterialize,
+              });
             }
           }
           cellXmlList.push(outCellXml);
         }
 
-        const rowOpenEnd = row.rawXml.indexOf('>');
+        const { gtIndex: rowGt, selfClosing: rowSelf } = findTagEnd(row.rawXml, 0);
         const openTag =
-          rowOpenEnd >= 0 && !row.selfClosing
-            ? row.rawXml.slice(0, rowOpenEnd + 1)
+          rowGt >= 0 && !rowSelf
+            ? row.rawXml.slice(0, rowGt + 1)
             : `<row ${upsertXmlAttrs(row.attrsRaw, { r: String(row.rowNumber) })}>`;
-        emittedRowsByNum.set(row.rowNumber, `${openTag}${cellXmlList.join('')}</row>`);
+        emittedRowsByNum.set(
+          row.rowNumber,
+          cellXmlList.length > 0
+            ? `${openTag}${cellXmlList.join('')}</row>`
+            : `<row ${stripRowStyleAttrs(upsertXmlAttrs(row.attrsRaw, { r: String(row.rowNumber) }))}/>`
+        );
       } else if (!row.cells.some((c) => keepFactoryCell(c.row, c.col))) {
-        // Count cleared unrelated cells in rows 1..9
         for (const c of row.cells) {
           clearedCellsCount++;
           clearedCellRefs.add(c.ref);
@@ -1308,7 +1491,9 @@ function rewriteWorksheetForFactory(
     if (hasFactoryBlock && row.rowNumber >= srcMinRow && row.rowNumber <= srcMaxRow) {
       const targetRowNum = row.rowNumber + dRow;
       outputMaxRow = Math.max(outputMaxRow, targetRowNum);
-      const factoryCellsInRow = row.cells.filter((c) => keepFactoryCell(c.row, c.col));
+      const factoryCellsInRow = row.cells
+        .filter((c) => keepFactoryCell(c.row, c.col))
+        .sort((a, b) => a.col - b.col);
 
       for (const c of row.cells) {
         if (!keepFactoryCell(c.row, c.col)) {
@@ -1318,20 +1503,28 @@ function rewriteWorksheetForFactory(
       }
 
       const movedCellsXml: string[] = [];
+      const seenMovedCols = new Set<number>();
       for (const cell of factoryCellsInRow) {
-        preservedCellsCount++;
         const newRow = cell.row + dRow;
         const newCol = cell.col + dCol;
+        if (seenMovedCols.has(newCol)) continue;
+        seenMovedCols.add(newCol);
+
+        preservedCellsCount++;
         const newRef = `${numberToColLetters(newCol)}${newRow}`;
         relocatedCellRefsMap.set(cell.ref, newRef);
         outputMaxCol = Math.max(outputMaxCol, newCol);
 
         let formulaToWrite: string | null = null;
+        let dropOrphanFormula = false;
+        let stripSharedAttrs = false;
+
         if (cell.hasFormula) {
           preservedFormulasCount++;
           let baseFormula = cell.formulaText;
           const fAttrs = parseXmlAttrs(cell.formulaAttrsRaw);
           if (fAttrs.t === 'shared' && fAttrs.si !== undefined && siNeedsMaterialize.has(fAttrs.si)) {
+            stripSharedAttrs = true;
             const master = sharedMasters.get(fAttrs.si);
             if (master) {
               baseFormula = shiftExcelFormula(
@@ -1340,10 +1533,15 @@ function rewriteWorksheetForFactory(
                 cell.col - master.masterCol
               );
               materializedSharedFormulasCount++;
+            } else if (!baseFormula) {
+              dropOrphanFormula = true;
             }
+          } else if (fAttrs.t === 'shared' && !baseFormula) {
+            const master = fAttrs.si !== undefined ? sharedMasters.get(fAttrs.si) : undefined;
+            if (!master) dropOrphanFormula = true;
           }
 
-          if (baseFormula) {
+          if (!dropOrphanFormula && baseFormula) {
             const refs = extractLocalFormulaCellRefs(baseFormula);
             for (const rr of refs) {
               const erClamped = Math.min(rr.er, model.maxRow);
@@ -1374,7 +1572,14 @@ function rewriteWorksheetForFactory(
           }
         }
 
-        movedCellsXml.push(relocateCellXml(cell.rawXml, newRef, formulaToWrite));
+        movedCellsXml.push(
+          relocateCellXml(cell.rawXml, newRef, formulaToWrite, {
+            stripSharedAttrs,
+            dropFormula: dropOrphanFormula,
+            dRow,
+            dCol,
+          })
+        );
       }
 
       const nextSpans = shiftSpansAttr(parseXmlAttrs(row.attrsRaw).spans, dCol);
@@ -1468,78 +1673,169 @@ function rewriteWorksheetForFactory(
       if (!parsedRef) continue;
       if (keepGlobalCell(parsedRef.row, parsedRef.col)) {
         outLinks.push(el.rawXml);
+        if (attrs['r:id']) keptHyperlinkRIds.add(attrs['r:id']);
       } else if (keepFactoryCell(parsedRef.row, parsedRef.col)) {
         const nextRef = `${numberToColLetters(parsedRef.col + dCol)}${parsedRef.row + dRow}`;
         const nextAttrs = upsertXmlAttrs(el.attrsRaw, { ref: nextRef });
         outLinks.push(`<hyperlink ${nextAttrs}/>`);
+        if (attrs['r:id']) keptHyperlinkRIds.add(attrs['r:id']);
       }
     }
-    if (outLinks.length === 0) {
-      newHyperlinksXml = '';
-    } else {
-      newHyperlinksXml = `<hyperlinks>${outLinks.join('')}</hyperlinks>`;
-    }
+    newHyperlinksXml = outLinks.length === 0 ? '' : `<hyperlinks>${outLinks.join('')}</hyperlinks>`;
   }
 
-  // 4. Relocate <conditionalFormatting> sqref if present
-  const wsBodyStart = getWorksheetOpenTagEnd(model.rawXml);
-  const replacements: Array<{ start: number; end: number; value: string }> = [];
-
-  if (wsBodyStart >= 0) {
-    const cfEls = findAllElements(model.rawXml, 'conditionalFormatting');
-    for (const cf of cfEls) {
-      const attrs = parseXmlAttrs(cf.attrsRaw);
-      const ranges = (attrs.sqref || '').split(/\s+/).filter(Boolean);
-      const keptRanges: string[] = [];
-      for (const rg of ranges) {
-        const parsed = parseRangeRef(rg);
-        if (!parsed) continue;
-        if (parsed.er < TARGET_FACTORY_START_ROW && keepGlobalCell(parsed.sr, parsed.sc)) {
-          keptRanges.push(rg);
-        } else if (
-          hasFactoryBlock &&
-          parsed.sr >= srcMinRow &&
-          parsed.er <= srcMaxRow &&
-          (dCol === 0 || (parsed.sc >= srcMinCol && parsed.ec <= srcMaxCol))
-        ) {
-          const nSr = parsed.sr + dRow;
-          const nSc = parsed.sc + dCol;
-          const nEr = parsed.er + dRow;
-          const nEc = parsed.ec + dCol;
-          if (nSr >= 1 && nSc >= 1) {
-            keptRanges.push(
-              parsed.sr === parsed.er && parsed.sc === parsed.ec
-                ? `${numberToColLetters(nSc)}${nSr}`
-                : `${numberToColLetters(nSc)}${nSr}:${numberToColLetters(nEc)}${nEr}`
-            );
-          }
+  // Helper to filter & shift space-separated sqref ranges
+  const filterAndShiftSqref = (rawSqref: string): string[] => {
+    const ranges = (rawSqref || '').split(/\s+/).filter(Boolean);
+    const kept: string[] = [];
+    for (const rg of ranges) {
+      const cleanRg = rg.replace(/\$/g, '');
+      const parsed = parseRangeRef(cleanRg);
+      if (!parsed) continue;
+      if (parsed.er < TARGET_FACTORY_START_ROW && keepGlobalCell(parsed.sr, parsed.sc)) {
+        kept.push(cleanRg);
+      } else if (
+        hasFactoryBlock &&
+        parsed.sr >= srcMinRow &&
+        parsed.er <= srcMaxRow &&
+        (dCol === 0 || (parsed.sc >= srcMinCol && parsed.ec <= srcMaxCol))
+      ) {
+        const nSr = parsed.sr + dRow;
+        const nSc = parsed.sc + dCol;
+        const nEr = parsed.er + dRow;
+        const nEc = parsed.ec + dCol;
+        if (nSr >= 1 && nSc >= 1) {
+          kept.push(
+            parsed.sr === parsed.er && parsed.sc === parsed.ec
+              ? `${numberToColLetters(nSc)}${nSr}`
+              : `${numberToColLetters(nSc)}${nSr}:${numberToColLetters(nEc)}${nEr}`
+          );
         }
       }
-      if (keptRanges.length === 0) {
-        replacements.push({ start: cf.start, end: cf.end, value: '' });
-      } else {
-        const nextAttrs = upsertXmlAttrs(cf.attrsRaw, { sqref: keptRanges.join(' ') });
+    }
+    return kept;
+  };
+
+  // 4. Relocate direct worksheet child elements safely (never touching nested <extLst> children)
+  const directWs = listDirectChildElements(model.rawXml, 'worksheet');
+  const replacements: Array<{ start: number; end: number; value: string }> = [];
+
+  if (directWs) {
+    for (const child of directWs.children) {
+      if (child.tagName === 'conditionalFormatting') {
+        const attrs = parseXmlAttrs(child.attrsRaw);
+        const keptRanges = filterAndShiftSqref(attrs.sqref || '');
+        if (keptRanges.length === 0) {
+          replacements.push({ start: child.start, end: child.end, value: '' });
+        } else {
+          const nextAttrs = upsertXmlAttrs(child.attrsRaw, { sqref: keptRanges.join(' ') });
+          let nextCfInner = child.innerXml;
+          if (hasFactoryBlock && (dRow !== 0 || dCol !== 0)) {
+            const formulaEls = findAllElements(child.innerXml, 'formula');
+            if (formulaEls.length > 0) {
+              const cfParts: string[] = [];
+              let cfCursor = 0;
+              for (const fEl of formulaEls) {
+                cfParts.push(child.innerXml.slice(cfCursor, fEl.start));
+                if (!fEl.selfClosing && fEl.innerXml) {
+                  const decodedF = decodeXmlEntities(fEl.innerXml);
+                  const shiftedF = relocateFormulaRefsForMovedBlock(decodedF, {
+                    srcMinRow,
+                    srcMaxRow,
+                    srcMinCol,
+                    srcMaxCol,
+                    dRow,
+                    dCol,
+                  });
+                  cfParts.push(`<formula>${escapeXmlText(shiftedF)}</formula>`);
+                } else {
+                  cfParts.push(fEl.rawXml);
+                }
+                cfCursor = fEl.end;
+              }
+              cfParts.push(child.innerXml.slice(cfCursor));
+              nextCfInner = cfParts.join('');
+            }
+          }
+          replacements.push({
+            start: child.start,
+            end: child.end,
+            value: `<conditionalFormatting ${nextAttrs}>${nextCfInner}</conditionalFormatting>`,
+          });
+        }
+      } else if (child.tagName === 'dataValidations' && !child.selfClosing) {
+        const dvEls = findAllElements(child.innerXml, 'dataValidation');
+        const outDvs: string[] = [];
+        for (const dv of dvEls) {
+          const dvAttrs = parseXmlAttrs(dv.attrsRaw);
+          const keptSqref = filterAndShiftSqref(dvAttrs.sqref || '');
+          if (keptSqref.length === 0) continue;
+          const nextDvAttrs = upsertXmlAttrs(dv.attrsRaw, { sqref: keptSqref.join(' ') });
+          outDvs.push(
+            dv.selfClosing
+              ? `<dataValidation ${nextDvAttrs}/>`
+              : `<dataValidation ${nextDvAttrs}>${dv.innerXml}</dataValidation>`
+          );
+        }
+        if (outDvs.length === 0) {
+          replacements.push({ start: child.start, end: child.end, value: '' });
+        } else {
+          const nextDvsAttrs = upsertXmlAttrs(child.attrsRaw, { count: String(outDvs.length) });
+          replacements.push({
+            start: child.start,
+            end: child.end,
+            value: `<dataValidations ${nextDvsAttrs}>${outDvs.join('')}</dataValidations>`,
+          });
+        }
+      } else if (child.tagName === 'ignoredErrors' && !child.selfClosing) {
+        const ieEls = findAllElements(child.innerXml, 'ignoredError');
+        const outIes: string[] = [];
+        for (const ie of ieEls) {
+          const ieAttrs = parseXmlAttrs(ie.attrsRaw);
+          const keptSqref = filterAndShiftSqref(ieAttrs.sqref || '');
+          if (keptSqref.length === 0) continue;
+          const nextIeAttrs = upsertXmlAttrs(ie.attrsRaw, { sqref: keptSqref.join(' ') });
+          outIes.push(
+            ie.selfClosing
+              ? `<ignoredError ${nextIeAttrs}/>`
+              : `<ignoredError ${nextIeAttrs}>${ie.innerXml}</ignoredError>`
+          );
+        }
         replacements.push({
-          start: cf.start,
-          end: cf.end,
-          value: `<conditionalFormatting ${nextAttrs}>${cf.innerXml}</conditionalFormatting>`,
+          start: child.start,
+          end: child.end,
+          value: outIes.length > 0 ? `<ignoredErrors>${outIes.join('')}</ignoredErrors>` : '',
         });
+      } else if (child.tagName === 'autoFilter' || child.tagName === 'sortState') {
+        // AutoFilter/SortState rows no longer match the filtered A10 block; strip cleanly so Excel never repairs AutoFilter
+        replacements.push({ start: child.start, end: child.end, value: '' });
+      } else if (child.tagName === 'tableParts') {
+        // Excel Tables cannot span moved/cleared rows; strip table wrapper while preserving 100% of cell styles/borders
+        if (!child.selfClosing) {
+          for (const tp of findAllElements(child.innerXml, 'tablePart')) {
+            const tpAttrs = parseXmlAttrs(tp.attrsRaw);
+            if (tpAttrs['r:id']) removedTableRIds.add(tpAttrs['r:id']);
+          }
+        }
+        replacements.push({ start: child.start, end: child.end, value: '' });
       }
     }
   }
 
   // 5. Update <dimension> and shift <cols> only if dCol !== 0
-  const dimSlice = findNextElement(model.rawXml, 'dimension', 0);
-  if (dimSlice) {
-    const dimRef = `A1:${numberToColLetters(Math.max(1, outputMaxCol))}${Math.max(1, outputMaxRow)}`;
-    replacements.push({
-      start: dimSlice.start,
-      end: dimSlice.end,
-      value: `<dimension ref="${dimRef}"/>`,
-    });
+  if (model.dimensionRaw && directWs) {
+    const dimSlice = directWs.children.find((c) => c.tagName === 'dimension');
+    if (dimSlice) {
+      const dimRef = `A1:${numberToColLetters(Math.max(1, outputMaxCol))}${Math.max(1, outputMaxRow)}`;
+      replacements.push({
+        start: dimSlice.start,
+        end: dimSlice.end,
+        value: `<dimension ref="${dimRef}"/>`,
+      });
+    }
   }
-  if (dCol !== 0 && hasFactoryBlock) {
-    const colsSlice = findNextElement(model.rawXml, 'cols', 0);
+  if (dCol !== 0 && hasFactoryBlock && directWs) {
+    const colsSlice = directWs.children.find((c) => c.tagName === 'cols');
     if (colsSlice) {
       replacements.push({
         start: colsSlice.start,
@@ -1575,6 +1871,7 @@ function rewriteWorksheetForFactory(
   const outParts: string[] = [];
   let cursor = 0;
   for (const rep of replacements) {
+    if (rep.start < cursor) continue;
     outParts.push(model.rawXml.slice(cursor, rep.start));
     outParts.push(rep.value);
     cursor = rep.end;
@@ -1585,6 +1882,8 @@ function rewriteWorksheetForFactory(
     rewrittenXml: outParts.join(''),
     clearedCellRefs,
     relocatedCellRefsMap,
+    keptHyperlinkRIds,
+    removedTableRIds,
     srcBounds: hasFactoryBlock
       ? { minRow: srcMinRow, maxRow: srcMaxRow, minCol: srcMinCol, maxCol: srcMaxCol }
       : null,
@@ -1608,70 +1907,393 @@ function rewriteWorksheetForFactory(
   };
 }
 
-function relocateCalcChainXml(
-  calcChainXml: string,
-  relocatedMapBySheetId: Map<string, Map<string, string>>,
-  clearedBySheetId: Map<string, Set<string>>
-): string {
-  const rootSlice = findNextElement(calcChainXml, 'calcChain', 0);
-  if (!rootSlice || rootSlice.selfClosing) return calcChainXml;
+function normalizeOoxmlTargetPath(baseXmlPath: string, target: string): string {
+  const cleanTarget = (target || '').split('#')[0].trim();
+  if (!cleanTarget) return '';
+  if (cleanTarget.startsWith('/')) {
+    return cleanTarget.slice(1);
+  }
+  const baseParts = baseXmlPath.split('/');
+  baseParts.pop(); // remove filename
+  for (const seg of cleanTarget.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      baseParts.pop();
+    } else {
+      baseParts.push(seg);
+    }
+  }
+  return baseParts.join('/');
+}
 
-  const entries = findAllElements(rootSlice.innerXml, 'c');
-  if (entries.length === 0) return calcChainXml;
+function validateXmlWellFormedSyntax(xmlInput: string): string | null {
+  const xml = stripUtf8Bom(xmlInput);
+  const stack: string[] = [];
+  let i = 0;
+  const len = xml.length;
 
-  let currentSheetId = '';
-  let prevWasDroppedWithI = false;
-  const keptXmlParts: string[] = [];
+  while (i < len) {
+    const lt = xml.indexOf('<', i);
+    if (lt < 0) break;
 
-  for (const entry of entries) {
-    const attrs = parseXmlAttrs(entry.attrsRaw);
-    const explicitSheetId = attrs.i || '';
-    if (explicitSheetId) {
-      currentSheetId = explicitSheetId;
+    if (xml.startsWith('<!--', lt)) {
+      const end = xml.indexOf('-->', lt + 4);
+      if (end < 0) return 'Unclosed XML comment.';
+      i = end + 3;
+      continue;
+    }
+    if (xml.startsWith('<?', lt)) {
+      const end = xml.indexOf('?>', lt + 2);
+      if (end < 0) return 'Unclosed XML processing instruction.';
+      i = end + 2;
+      continue;
+    }
+    if (xml.startsWith('<![CDATA[', lt)) {
+      const end = xml.indexOf(']]>', lt + 9);
+      if (end < 0) return 'Unclosed CDATA section.';
+      i = end + 3;
+      continue;
+    }
+    if (xml.startsWith('<!', lt)) {
+      const gt = xml.indexOf('>', lt + 2);
+      if (gt < 0) return 'Unclosed XML declaration.';
+      i = gt + 1;
+      continue;
     }
 
-    const clearedSet = clearedBySheetId.get(currentSheetId);
-    const relocMap = relocatedMapBySheetId.get(currentSheetId);
-    const ref = attrs.r || '';
-    const isCleared = Boolean(clearedSet && ref && clearedSet.has(ref));
-    const relocatedRef = relocMap?.get(ref);
+    const { gtIndex, selfClosing } = findTagEnd(xml, lt);
+    if (gtIndex < 0) return `Unclosed XML tag near offset ${lt}.`;
 
-    if (isCleared || (relocMap && ref && !relocatedRef)) {
-      if (explicitSheetId) {
-        prevWasDroppedWithI = true;
+    const tagContent = xml.slice(lt + 1, selfClosing ? gtIndex - 1 : gtIndex).trim();
+    if (!tagContent) return `Empty XML tag <> near offset ${lt}.`;
+
+    if (tagContent.startsWith('/')) {
+      const closeName = tagContent.slice(1).trim();
+      const expected = stack.pop();
+      if (expected !== closeName) {
+        return `Mismatched XML closing tag </${closeName}> (expected </${expected || 'EOF'}>).`;
+      }
+    } else {
+      const nameMatch = /^([A-Za-z0-9_:\-]+)/.exec(tagContent);
+      if (!nameMatch) return `Invalid XML tag name near "${tagContent.slice(0, 30)}".`;
+      if (!selfClosing) {
+        stack.push(nameMatch[1]);
+      }
+    }
+    i = gtIndex + 1;
+  }
+
+  if (stack.length > 0) {
+    return `Unclosed XML tag(s): ${stack.join(', ')}.`;
+  }
+  return null;
+}
+
+async function stripCalcChainFromPackage(outZip: JSZip): Promise<void> {
+  // Remove xl/calcChain.xml so Excel rebuilds a clean dependency graph on open
+  outZip.remove('xl/calcChain.xml');
+
+  const wbRelsFile = outZip.file('xl/_rels/workbook.xml.rels');
+  if (wbRelsFile) {
+    const relsXml = stripUtf8Bom(await wbRelsFile.async('string'));
+    const relEls = findAllElements(relsXml, 'Relationship');
+    let nextRels = '';
+    let cursor = 0;
+    let changed = false;
+    for (const r of relEls) {
+      const attrs = parseXmlAttrs(r.attrsRaw);
+      const targetNorm = (attrs.Target || '').toLowerCase();
+      const typeNorm = (attrs.Type || '').toLowerCase();
+      if (targetNorm.endsWith('calcchain.xml') || typeNorm.endsWith('/calcchain')) {
+        nextRels += relsXml.slice(cursor, r.start);
+        cursor = r.end;
+        changed = true;
+      }
+    }
+    if (changed) {
+      nextRels += relsXml.slice(cursor);
+      outZip.file('xl/_rels/workbook.xml.rels', nextRels);
+    }
+  }
+
+  const ctFile = outZip.file('[Content_Types].xml');
+  if (ctFile) {
+    const ctXml = stripUtf8Bom(await ctFile.async('string'));
+    const ovEls = findAllElements(ctXml, 'Override');
+    let nextCt = '';
+    let cursor = 0;
+    let changed = false;
+    for (const ov of ovEls) {
+      const attrs = parseXmlAttrs(ov.attrsRaw);
+      if ((attrs.PartName || '').toLowerCase() === '/xl/calcchain.xml') {
+        nextCt += ctXml.slice(cursor, ov.start);
+        cursor = ov.end;
+        changed = true;
+      }
+    }
+    if (changed) {
+      nextCt += ctXml.slice(cursor);
+      outZip.file('[Content_Types].xml', nextCt);
+    }
+  }
+}
+
+async function cleanSheetRelsAndCommentsForModifiedSheet(params: {
+  outZip: JSZip;
+  sheetTargetPath: string;
+  outcome: SheetRewriteOutcome;
+  removedPartCandidates: Set<string>;
+}): Promise<void> {
+  const { outZip, sheetTargetPath, outcome, removedPartCandidates } = params;
+  const sheetFileName = sheetTargetPath.split('/').pop() || '';
+  const sheetRelsPath = `xl/worksheets/_rels/${sheetFileName}.rels`;
+  const relsFile = outZip.file(sheetRelsPath);
+  if (!relsFile) return;
+
+  const relsXml = stripUtf8Bom(await relsFile.async('string'));
+  const relEls = findAllElements(relsXml, 'Relationship');
+  if (relEls.length === 0) return;
+
+  const rIdsToRemove = new Set<string>(outcome.removedTableRIds);
+  let removeLegacyDrawing = false;
+
+  for (const r of relEls) {
+    const attrs = parseXmlAttrs(r.attrsRaw);
+    const rId = attrs.Id || '';
+    const typeLower = (attrs.Type || '').toLowerCase();
+    const targetPath = normalizeOoxmlTargetPath(sheetTargetPath, attrs.Target || '');
+
+    if (rIdsToRemove.has(rId)) {
+      if (targetPath) removedPartCandidates.add(targetPath);
+      continue;
+    }
+
+    if (typeLower.endsWith('/hyperlink')) {
+      if (rId && !outcome.keptHyperlinkRIds.has(rId)) {
+        rIdsToRemove.add(rId);
       }
       continue;
     }
 
-    let entryXml = entry.rawXml;
-    if (relocatedRef && relocatedRef !== ref) {
-      const nextAttrs = upsertXmlAttrs(entry.attrsRaw, { r: relocatedRef });
-      entryXml = entry.selfClosing
-        ? `<c ${nextAttrs}/>`
-        : `<c ${nextAttrs}>${entry.innerXml}</c>`;
+    if (typeLower.endsWith('/comments') && targetPath) {
+      const commentsFile = outZip.file(targetPath);
+      if (!commentsFile) continue;
+      const commentsXml = stripUtf8Bom(await commentsFile.async('string'));
+      const commentListEl = findNextElement(commentsXml, 'commentList', 0);
+      if (!commentListEl || commentListEl.selfClosing) continue;
+
+      const commentEls = findAllElements(commentListEl.innerXml, 'comment');
+      const keptComments: string[] = [];
+      for (const cm of commentEls) {
+        const cAttrs = parseXmlAttrs(cm.attrsRaw);
+        const origRef = (cAttrs.ref || '').trim();
+        const newRef = origRef ? outcome.relocatedCellRefsMap.get(origRef) : undefined;
+        if (!newRef) continue;
+        const nextAttrs = upsertXmlAttrs(cm.attrsRaw, { ref: newRef });
+        keptComments.push(
+          cm.selfClosing
+            ? `<comment ${nextAttrs}/>`
+            : `<comment ${nextAttrs}>${cm.innerXml}</comment>`
+        );
+      }
+
+      if (keptComments.length === 0) {
+        rIdsToRemove.add(rId);
+        removedPartCandidates.add(targetPath);
+        removeLegacyDrawing = true;
+      } else {
+        const nextCommentsXml =
+          commentsXml.slice(0, commentListEl.start) +
+          `<commentList>${keptComments.join('')}</commentList>` +
+          commentsXml.slice(commentListEl.end);
+        outZip.file(targetPath, nextCommentsXml);
+      }
+      continue;
     }
 
-    if (prevWasDroppedWithI && !explicitSheetId && currentSheetId) {
-      entryXml = entryXml.replace('<c ', `<c i="${currentSheetId}" `);
-      prevWasDroppedWithI = false;
-    } else if (explicitSheetId) {
-      prevWasDroppedWithI = false;
+    if (typeLower.endsWith('/threadedcomment') && targetPath) {
+      const tcFile = outZip.file(targetPath);
+      if (!tcFile) continue;
+      const tcXml = stripUtf8Bom(await tcFile.async('string'));
+      const tcEls = findAllElements(tcXml, 'threadedComment');
+      let nextTc = '';
+      let tcCursor = 0;
+      let keptCount = 0;
+      for (const tc of tcEls) {
+        const tcAttrs = parseXmlAttrs(tc.attrsRaw);
+        const origRef = (tcAttrs.ref || '').trim();
+        const newRef = origRef ? outcome.relocatedCellRefsMap.get(origRef) : undefined;
+        nextTc += tcXml.slice(tcCursor, tc.start);
+        if (newRef) {
+          keptCount++;
+          const nextAttrs = upsertXmlAttrs(tc.attrsRaw, { ref: newRef });
+          nextTc += tc.selfClosing
+            ? `<threadedComment ${nextAttrs}/>`
+            : `<threadedComment ${nextAttrs}>${tc.innerXml}</threadedComment>`;
+        }
+        tcCursor = tc.end;
+      }
+      nextTc += tcXml.slice(tcCursor);
+      if (keptCount === 0) {
+        rIdsToRemove.add(rId);
+        removedPartCandidates.add(targetPath);
+      } else {
+        outZip.file(targetPath, nextTc);
+      }
     }
-
-    keptXmlParts.push(entryXml);
   }
 
-  const openEnd = rootSlice.rawXml.indexOf('>') + 1;
-  const newRoot =
-    keptXmlParts.length > 0
-      ? rootSlice.rawXml.slice(0, openEnd) + keptXmlParts.join('') + '</calcChain>'
-      : `<calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>`;
+  // Update VML comment anchor rows/cols if sheet has a vmlDrawing linked to comments
+  for (const r of relEls) {
+    const attrs = parseXmlAttrs(r.attrsRaw);
+    const rId = attrs.Id || '';
+    const typeLower = (attrs.Type || '').toLowerCase();
+    const targetPath = normalizeOoxmlTargetPath(sheetTargetPath, attrs.Target || '');
+    if (!typeLower.endsWith('/vmldrawing') || !targetPath) continue;
 
-  return (
-    calcChainXml.slice(0, rootSlice.start) +
-    newRoot +
-    calcChainXml.slice(rootSlice.end)
-  );
+    if (removeLegacyDrawing) {
+      rIdsToRemove.add(rId);
+      removedPartCandidates.add(targetPath);
+      continue;
+    }
+
+    const vmlFile = outZip.file(targetPath);
+    if (!vmlFile) continue;
+    const vmlXml = stripUtf8Bom(await vmlFile.async('string'));
+    const shapeEls = findAllElements(vmlXml, 'v:shape');
+    if (shapeEls.length > 0) {
+      let nextVml = '';
+      let vCursor = 0;
+      for (const sh of shapeEls) {
+        nextVml += vmlXml.slice(vCursor, sh.start);
+        const clientData = findNextElement(sh.innerXml, 'x:ClientData', 0);
+        const clientType = clientData ? parseXmlAttrs(clientData.attrsRaw).ObjectType : '';
+        if (clientData && clientType === 'Note') {
+          const rowEl = findNextElement(clientData.innerXml, 'x:Row', 0);
+          const colEl = findNextElement(clientData.innerXml, 'x:Column', 0);
+          const r0 = rowEl ? Number(rowEl.innerXml.trim()) : NaN;
+          const c0 = colEl ? Number(colEl.innerXml.trim()) : NaN;
+          if (Number.isInteger(r0) && Number.isInteger(c0) && rowEl && colEl) {
+            const origRef = `${numberToColLetters(c0 + 1)}${r0 + 1}`;
+            const newRef = outcome.relocatedCellRefsMap.get(origRef);
+            const parsedNew = newRef ? parseCellRef(newRef) : null;
+            if (!parsedNew) {
+              vCursor = sh.end;
+              continue;
+            }
+            const nextCdInner =
+              clientData.innerXml
+                .replace(/<x:Row>\s*\d+\s*<\/x:Row>/, `<x:Row>${parsedNew.row - 1}</x:Row>`)
+                .replace(/<x:Column>\s*\d+\s*<\/x:Column>/, `<x:Column>${parsedNew.col - 1}</x:Column>`);
+            const nextShInner =
+              sh.innerXml.slice(0, clientData.openTagEnd) +
+              nextCdInner +
+              sh.innerXml.slice(clientData.closeTagStart);
+            nextVml += sh.rawXml.slice(0, sh.openTagEnd - sh.start) + nextShInner + '</v:shape>';
+          } else {
+            nextVml += sh.rawXml;
+          }
+        } else {
+          nextVml += sh.rawXml;
+        }
+        vCursor = sh.end;
+      }
+      nextVml += vmlXml.slice(vCursor);
+      outZip.file(targetPath, nextVml);
+    }
+  }
+
+  if (removeLegacyDrawing) {
+    const wsFile = outZip.file(sheetTargetPath);
+    if (wsFile) {
+      const wsXml = stripUtf8Bom(await wsFile.async('string'));
+      outZip.file(sheetTargetPath, upsertWorksheetElement(wsXml, 'legacyDrawing', ''));
+    }
+  }
+
+  if (rIdsToRemove.size > 0) {
+    let nextRels = '';
+    let cursor = 0;
+    let remainingCount = 0;
+    for (const r of relEls) {
+      const attrs = parseXmlAttrs(r.attrsRaw);
+      if (attrs.Id && rIdsToRemove.has(attrs.Id)) {
+        nextRels += relsXml.slice(cursor, r.start);
+        cursor = r.end;
+      } else {
+        remainingCount++;
+      }
+    }
+    nextRels += relsXml.slice(cursor);
+    if (remainingCount === 0) {
+      outZip.remove(sheetRelsPath);
+    } else {
+      outZip.file(sheetRelsPath, nextRels);
+    }
+  }
+}
+
+async function pruneUnreferencedPartsAndContentTypes(
+  outZip: JSZip,
+  candidatePaths: Set<string>
+): Promise<void> {
+  if (candidatePaths.size === 0) return;
+
+  const referencedPaths = new Set<string>();
+  const relsFiles: Array<{ path: string; zipObj: JSZip.JSZipObject }> = [];
+  outZip.forEach((relPath, zipObj) => {
+    if (!zipObj.dir && relPath.endsWith('.rels')) {
+      relsFiles.push({ path: relPath, zipObj });
+    }
+  });
+
+  for (const rf of relsFiles) {
+    // Map e.g. 'xl/worksheets/_rels/sheet1.xml.rels' -> owner 'xl/worksheets/sheet1.xml'
+    const ownerPath = rf.path
+      .replace(/\/_rels\//, '/')
+      .replace(/^_rels\//, '')
+      .replace(/\.rels$/, '');
+    const xml = stripUtf8Bom(await rf.zipObj.async('string'));
+    for (const r of findAllElements(xml, 'Relationship')) {
+      const attrs = parseXmlAttrs(r.attrsRaw);
+      if (attrs.TargetMode === 'External' || !attrs.Target) continue;
+      const resolved = normalizeOoxmlTargetPath(ownerPath, attrs.Target);
+      if (resolved) referencedPaths.add(resolved.toLowerCase());
+    }
+  }
+
+  const actuallyRemoved = new Set<string>();
+  for (const p of candidatePaths) {
+    const norm = p.replace(/^\/+/, '');
+    if (!referencedPaths.has(norm.toLowerCase())) {
+      outZip.remove(norm);
+      actuallyRemoved.add(`/${norm}`.toLowerCase());
+    }
+  }
+
+  if (actuallyRemoved.size > 0) {
+    const ctFile = outZip.file('[Content_Types].xml');
+    if (ctFile) {
+      const ctXml = stripUtf8Bom(await ctFile.async('string'));
+      const ovEls = findAllElements(ctXml, 'Override');
+      let nextCt = '';
+      let cursor = 0;
+      let changed = false;
+      for (const ov of ovEls) {
+        const attrs = parseXmlAttrs(ov.attrsRaw);
+        const partNorm = (attrs.PartName || '').toLowerCase();
+        if (actuallyRemoved.has(partNorm)) {
+          nextCt += ctXml.slice(cursor, ov.start);
+          cursor = ov.end;
+          changed = true;
+        }
+      }
+      if (changed) {
+        nextCt += ctXml.slice(cursor);
+        outZip.file('[Content_Types].xml', nextCt);
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1681,6 +2303,7 @@ function relocateCalcChainXml(
 interface WorkbookSheetEntry {
   name: string;
   sheetId: string;
+  sheetIndex: number; // 0-based index in <sheets> (used for localSheetId)
   rId: string;
   targetPath: string; // e.g. 'xl/worksheets/sheet1.xml'
 }
@@ -1702,7 +2325,7 @@ function resolveWorkbookSheets(workbookXml: string, relsXml: string): WorkbookSh
 
   const sheetEls = findAllElements(workbookXml, 'sheet');
   const entries: WorkbookSheetEntry[] = [];
-  for (const s of sheetEls) {
+  sheetEls.forEach((s, idx) => {
     const attrs = parseXmlAttrs(s.attrsRaw);
     const rId = attrs['r:id'] || '';
     const targetPath = relMap.get(rId) || '';
@@ -1710,11 +2333,12 @@ function resolveWorkbookSheets(workbookXml: string, relsXml: string): WorkbookSh
       entries.push({
         name: attrs.name,
         sheetId: attrs.sheetId || '',
+        sheetIndex: idx,
         rId,
         targetPath,
       });
     }
-  }
+  });
   return entries;
 }
 
@@ -2193,27 +2817,29 @@ function getWorksheetOpenTagEnd(xml: string): number {
 }
 
 function upsertWorksheetElement(
-  xml: string,
+  rawXml: string,
   tagName: (typeof WORKSHEET_ELEMENT_ORDER)[number],
   newElementXml: string
 ): string {
-  const wsBodyStart = getWorksheetOpenTagEnd(xml);
-  if (wsBodyStart < 0) return xml;
-  const existing = findNextElement(xml, tagName, wsBodyStart);
+  const xml = stripUtf8Bom(rawXml);
+  const parsed = listDirectChildElements(xml, 'worksheet');
+  if (!parsed) return xml;
+
+  const existing = parsed.children.find((c) => c.tagName === tagName);
   if (existing) {
     return xml.slice(0, existing.start) + newElementXml + xml.slice(existing.end);
   }
   if (!newElementXml) return xml;
 
   const orderIdx = WORKSHEET_ELEMENT_ORDER.indexOf(tagName);
-  let insertPos = xml.lastIndexOf('</worksheet>');
-  if (insertPos < 0) return xml;
+  let insertPos = parsed.bodyEnd;
 
   if (orderIdx >= 0) {
     for (let i = orderIdx + 1; i < WORKSHEET_ELEMENT_ORDER.length; i++) {
-      const nextSlice = findNextElement(xml, WORKSHEET_ELEMENT_ORDER[i], wsBodyStart);
-      if (nextSlice && nextSlice.start < insertPos) {
-        insertPos = nextSlice.start;
+      const nextTag = WORKSHEET_ELEMENT_ORDER[i];
+      const nextChild = parsed.children.find((c) => c.tagName === nextTag);
+      if (nextChild && nextChild.start < insertPos) {
+        insertPos = nextChild.start;
         break;
       }
     }
@@ -2223,16 +2849,15 @@ function upsertWorksheetElement(
 }
 
 function applyOnePagePrintSetupToSheetXml(
-  sheetXml: string,
+  rawSheetXml: string,
   options?: { paperSizeMode?: 'A3' | 'preserve' }
 ): string {
-  const wsBodyStart = getWorksheetOpenTagEnd(sheetXml);
-  if (wsBodyStart < 0) return sheetXml;
-
-  let outXml = sheetXml;
+  let outXml = stripUtf8Bom(rawSheetXml);
+  const parsed = listDirectChildElements(outXml, 'worksheet');
+  if (!parsed) return outXml;
 
   // 1. Ensure <sheetPr> contains <pageSetUpPr fitToPage="1"/> (preserving tabColor / outlinePr)
-  const existingSheetPr = findNextElement(outXml, 'sheetPr', wsBodyStart);
+  const existingSheetPr = parsed.children.find((c) => c.tagName === 'sheetPr') || null;
   let nextSheetPrXml = '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>';
   if (existingSheetPr) {
     const attrsPart = existingSheetPr.attrsRaw ? ` ${existingSheetPr.attrsRaw}` : '';
@@ -2257,21 +2882,24 @@ function applyOnePagePrintSetupToSheetXml(
   outXml = upsertWorksheetElement(outXml, 'sheetPr', nextSheetPrXml);
 
   // 2. Set <printOptions horizontalCentered="1"/> before <pageMargins>/<pageSetup>
-  const bodyAfterPr = getWorksheetOpenTagEnd(outXml);
-  const existingPrintOptions = findNextElement(outXml, 'printOptions', bodyAfterPr);
+  const existingPrintOptions = findDirectChildElement(outXml, 'worksheet', 'printOptions');
   const printOptionsAttrs = upsertXmlAttrs(existingPrintOptions?.attrsRaw || '', {
     horizontalCentered: '1',
   });
   outXml = upsertWorksheetElement(outXml, 'printOptions', `<printOptions ${printOptionsAttrs}/>`);
 
-  // 3. Configure <pageSetup> (keep <pageMargins> untouched)
-  const bodyAfterPrintOpts = getWorksheetOpenTagEnd(outXml);
-  const existingPageSetup = findNextElement(outXml, 'pageSetup', bodyAfterPrintOpts);
+  // 3. Configure <pageSetup> (keep <pageMargins> untouched; strip sentinel/zero DPI like 4294967295)
+  const existingPageSetup = findDirectChildElement(outXml, 'worksheet', 'pageSetup');
   const existingSetupAttrs = parseXmlAttrs(existingPageSetup?.attrsRaw || '');
   const paperSizeCode =
     options?.paperSizeMode === 'preserve' && existingSetupAttrs.paperSize
       ? existingSetupAttrs.paperSize
       : '8'; // OOXML paperSize="8" = A3 (297x420mm)
+
+  const hDpi = existingSetupAttrs.horizontalDpi;
+  const vDpi = existingSetupAttrs.verticalDpi;
+  const cleanHDpi = !hDpi || hDpi === '4294967295' || hDpi === '0' ? null : hDpi;
+  const cleanVDpi = !vDpi || vDpi === '4294967295' || vDpi === '0' ? null : vDpi;
 
   const pageSetupAttrs = upsertXmlAttrs(existingPageSetup?.attrsRaw || '', {
     paperSize: paperSizeCode,
@@ -2279,6 +2907,9 @@ function applyOnePagePrintSetupToSheetXml(
     fitToWidth: '1',
     fitToHeight: '1',
     scale: null,
+    usePrinterDefaults: null,
+    horizontalDpi: cleanHDpi,
+    verticalDpi: cleanVDpi,
   });
   outXml = upsertWorksheetElement(outXml, 'pageSetup', `<pageSetup ${pageSetupAttrs}/>`);
 
@@ -2347,26 +2978,28 @@ function computeRelocatedPrintBoundsForSheet(params: {
 }
 
 function upsertWorkbookPrintDefinedNames(
-  workbookXml: string,
+  rawWorkbookXml: string,
   printEntries: ComputedSheetPrintBounds[]
 ): string {
-  const wbIdx = workbookXml.indexOf('<workbook');
-  if (wbIdx < 0) return workbookXml;
-  const { gtIndex: wbGt } = findTagEnd(workbookXml, wbIdx);
-  if (wbGt < 0) return workbookXml;
-  const wbBodyStart = wbGt + 1;
+  let outWorkbook = stripUtf8Bom(rawWorkbookXml);
+  const parsedWb = listDirectChildElements(outWorkbook, 'workbook');
+  if (!parsedWb) return outWorkbook;
 
   const targetLocalIds = new Set(printEntries.map((e) => String(e.localSheetId)));
-  const existingDefinedNames = findNextElement(workbookXml, 'definedNames', wbBodyStart);
+  const existingDefinedNames =
+    parsedWb.children.find((c) => c.tagName === 'definedNames') || null;
 
   const keptDefinedNamesXml: string[] = [];
   if (existingDefinedNames && !existingDefinedNames.selfClosing) {
     for (const dn of findAllElements(existingDefinedNames.innerXml, 'definedName')) {
       const attrs = parseXmlAttrs(dn.attrsRaw);
-      const isTargetPrintDef =
-        targetLocalIds.has(attrs.localSheetId || '') &&
-        (attrs.name === '_xlnm.Print_Area' || attrs.name === '_xlnm.Print_Titles');
-      if (!isTargetPrintDef) {
+      const isTargetSheet = targetLocalIds.has(attrs.localSheetId || '');
+      const isTargetStripName =
+        isTargetSheet &&
+        (attrs.name === '_xlnm.Print_Area' ||
+          attrs.name === '_xlnm.Print_Titles' ||
+          attrs.name === '_xlnm._FilterDatabase');
+      if (!isTargetStripName) {
         keptDefinedNamesXml.push(dn.rawXml);
       }
     }
@@ -2383,33 +3016,66 @@ function upsertWorkbookPrintDefinedNames(
     }
   }
 
-  const newDefinedNamesXml = `<definedNames>${keptDefinedNamesXml.join('')}</definedNames>`;
+  const newDefinedNamesXml =
+    keptDefinedNamesXml.length > 0
+      ? `<definedNames>${keptDefinedNamesXml.join('')}</definedNames>`
+      : '';
 
+  // Remove existing <definedNames> first, then insert in strict ECMA-376 <workbook> schema order before <calcPr>
   if (existingDefinedNames) {
-    return (
-      workbookXml.slice(0, existingDefinedNames.start) +
-      newDefinedNamesXml +
-      workbookXml.slice(existingDefinedNames.end)
-    );
+    outWorkbook =
+      outWorkbook.slice(0, existingDefinedNames.start) +
+      outWorkbook.slice(existingDefinedNames.end);
   }
-
-  // Insert in strict ECMA-376 <workbook> schema order before <calcPr> / trailing elements
-  let insertPos = workbookXml.lastIndexOf('</workbook>');
-  if (insertPos < 0) return workbookXml;
-
-  for (const tag of WORKBOOK_POST_DEFINED_NAMES_TAGS) {
-    const slice = findNextElement(workbookXml, tag, wbBodyStart);
-    if (slice && slice.start < insertPos) {
-      insertPos = slice.start;
-      break;
+  if (newDefinedNamesXml) {
+    const parsedForInsert = listDirectChildElements(outWorkbook, 'workbook');
+    if (parsedForInsert) {
+      let insertPos = parsedForInsert.bodyEnd;
+      for (const tag of WORKBOOK_POST_DEFINED_NAMES_TAGS) {
+        const nextEl = parsedForInsert.children.find((c) => c.tagName === tag);
+        if (nextEl && nextEl.start < insertPos) {
+          insertPos = nextEl.start;
+          break;
+        }
+      }
+      outWorkbook =
+        outWorkbook.slice(0, insertPos) +
+        newDefinedNamesXml +
+        outWorkbook.slice(insertPos);
     }
   }
 
-  return (
-    workbookXml.slice(0, insertPos) +
-    newDefinedNamesXml +
-    workbookXml.slice(insertPos)
-  );
+  // Ensure <calcPr fullCalcOnLoad="1"/> so Excel rebuilds a fresh dependency tree cleanly
+  const parsedAfterDn = listDirectChildElements(outWorkbook, 'workbook');
+  if (parsedAfterDn) {
+    const existingCalcPr = parsedAfterDn.children.find((c) => c.tagName === 'calcPr') || null;
+    if (existingCalcPr) {
+      const nextCalcAttrs = upsertXmlAttrs(existingCalcPr.attrsRaw, { fullCalcOnLoad: '1' });
+      const replacementCalcPr = existingCalcPr.selfClosing
+        ? `<calcPr ${nextCalcAttrs}/>`
+        : `<calcPr ${nextCalcAttrs}>${existingCalcPr.innerXml}</calcPr>`;
+      outWorkbook =
+        outWorkbook.slice(0, existingCalcPr.start) +
+        replacementCalcPr +
+        outWorkbook.slice(existingCalcPr.end);
+    } else {
+      let calcInsertPos = parsedAfterDn.bodyEnd;
+      for (const tag of WORKBOOK_POST_DEFINED_NAMES_TAGS) {
+        if (tag === 'calcPr') continue;
+        const nextEl = parsedAfterDn.children.find((c) => c.tagName === tag);
+        if (nextEl && nextEl.start < calcInsertPos) {
+          calcInsertPos = nextEl.start;
+          break;
+        }
+      }
+      outWorkbook =
+        outWorkbook.slice(0, calcInsertPos) +
+        '<calcPr calcId="191029" fullCalcOnLoad="1"/>' +
+        outWorkbook.slice(calcInsertPos);
+    }
+  }
+
+  return outWorkbook;
 }
 
 // ---------------------------------------------------------------------------
@@ -2491,9 +3157,9 @@ async function validateSplitWorkbookPreservation(params: {
   }
 
   // Parse workbook-level _xlnm.Print_Area and _xlnm.Print_Titles + schema order check
-  const definedNamesEl = findNextElement(outWorkbookXml, 'definedNames', 0);
-  const sheetsEl = findNextElement(outWorkbookXml, 'sheets', 0);
-  const calcPrEl = findNextElement(outWorkbookXml, 'calcPr', 0);
+  const definedNamesEl = findDirectChildElement(outWorkbookXml, 'workbook', 'definedNames');
+  const sheetsEl = findDirectChildElement(outWorkbookXml, 'workbook', 'sheets');
+  const calcPrEl = findDirectChildElement(outWorkbookXml, 'workbook', 'calcPr');
   if (
     definedNamesEl &&
     ((sheetsEl && definedNamesEl.start < sheetsEl.end) ||
@@ -2524,7 +3190,6 @@ async function validateSplitWorkbookPreservation(params: {
 
   const detectedZonesSet = new Set<string>();
   const previewRows: FactorySplitResult['previewRows'] = [];
-  const expectedRelocFormulaRefsBySheetId = new Map<string, Set<string>>();
 
   for (let idx = 0; idx < params.sheetEntries.length; idx++) {
     const srcSheet = params.sheetEntries[idx];
@@ -2576,11 +3241,6 @@ async function validateSplitWorkbookPreservation(params: {
     }
 
     const outModel = parseWorksheetXmlModel(outXml, params.sharedStrings);
-    const validFormulaRefs = new Set<string>();
-    for (const c of outModel.cellMap.values()) {
-      if (c.hasFormula) validFormulaRefs.add(c.ref);
-    }
-    expectedRelocFormulaRefsBySheetId.set(srcSheet.sheetId, validFormulaRefs);
 
     // 1. Structural layout tags must be preserved (when dCol === 0, <cols> is verbatim; when dCol !== 0, shifted widths checked below)
     if (
@@ -2596,25 +3256,24 @@ async function validateSplitWorkbookPreservation(params: {
     }
 
     // 1b. Verify 1-page Print Setup & Print Area on this Plan sheet
-    const wsBodyStart = getWorksheetOpenTagEnd(outXml);
-    const outSheetPr = findNextElement(outXml, 'sheetPr', wsBodyStart);
+    const outSheetPr = findDirectChildElement(outXml, 'worksheet', 'sheetPr');
     const outPageSetUpPr = outSheetPr ? findNextElement(outSheetPr.innerXml, 'pageSetUpPr', 0) : null;
     const fitToPage = outPageSetUpPr ? parseXmlAttrs(outPageSetUpPr.attrsRaw).fitToPage === '1' : false;
 
-    const outPrintOpts = findNextElement(outXml, 'printOptions', wsBodyStart);
+    const outPrintOpts = findDirectChildElement(outXml, 'worksheet', 'printOptions');
     const horizontalCentered = outPrintOpts
       ? parseXmlAttrs(outPrintOpts.attrsRaw).horizontalCentered === '1'
       : false;
 
-    const outPageSetup = findNextElement(outXml, 'pageSetup', wsBodyStart);
+    const outPageSetup = findDirectChildElement(outXml, 'worksheet', 'pageSetup');
     const setupAttrs = outPageSetup ? parseXmlAttrs(outPageSetup.attrsRaw) : {};
     const fitToWidth = Number(setupAttrs.fitToWidth || '0');
     const fitToHeight = Number(setupAttrs.fitToHeight || '0');
     const orientation = setupAttrs.orientation || '';
     const paperSizeCode = setupAttrs.paperSize || '';
 
-    const outSheetDataSlice = findNextElement(outXml, 'sheetData', wsBodyStart);
-    const outPageMarginsSlice = findNextElement(outXml, 'pageMargins', wsBodyStart);
+    const outSheetDataSlice = findDirectChildElement(outXml, 'worksheet', 'sheetData');
+    const outPageMarginsSlice = findDirectChildElement(outXml, 'worksheet', 'pageMargins');
     if (
       !outSheetPr ||
       !outPrintOpts ||
@@ -2628,6 +3287,11 @@ async function validateSplitWorkbookPreservation(params: {
       errors.push(`Worksheet "${srcSheet.name}" print XML elements violate ECMA-376 order.`);
     }
 
+    if (setupAttrs.horizontalDpi === '4294967295' || setupAttrs.verticalDpi === '4294967295') {
+      printSetupConfigured = false;
+      errors.push(`Worksheet "${srcSheet.name}" <pageSetup> contains invalid DPI 4294967295.`);
+    }
+
     if (!fitToPage || fitToWidth !== 1 || fitToHeight !== 1 || orientation !== 'landscape' || !horizontalCentered) {
       printSetupConfigured = false;
       errors.push(
@@ -2635,8 +3299,8 @@ async function validateSplitWorkbookPreservation(params: {
       );
     }
 
-    const outPrintArea = printAreaByLocalSheetId.get(idx) || '';
-    const outPrintTitles = printTitlesByLocalSheetId.get(idx) || null;
+    const outPrintArea = printAreaByLocalSheetId.get(srcSheet.sheetIndex) || '';
+    const outPrintTitles = printTitlesByLocalSheetId.get(srcSheet.sheetIndex) || null;
     const expectedBounds = params.expectedPrintBoundsByPath.get(srcSheet.targetPath);
 
     if (!outPrintArea) {
@@ -2875,19 +3539,82 @@ async function validateSplitWorkbookPreservation(params: {
     errors.push(`${params.targetFactory} planning section was not found in the uploaded Master Plan sheet.`);
   }
 
-  // 6. Verify calcChain.xml references valid existing formula cells in the relocated output
-  const outCalcChainXml = await outZip.file('xl/calcChain.xml')?.async('string');
-  if (outCalcChainXml) {
-    const entries = findAllElements(outCalcChainXml, 'c');
-    let curId = '';
-    for (const entry of entries) {
-      const attrs = parseXmlAttrs(entry.attrsRaw);
-      if (attrs.i) curId = attrs.i;
-      const validSet = expectedRelocFormulaRefsBySheetId.get(curId);
-      if (validSet && attrs.r && !validSet.has(attrs.r)) {
-        calcChainConsistent = false;
-        errors.push(`xl/calcChain.xml references non-formula or unrelocated cell ${attrs.r}.`);
+  // 6. Verify XML well-formedness, .rels integrity, shared formula integrity & clean calcChain removal
+  if (outZip.file('xl/calcChain.xml')) {
+    calcChainConsistent = false;
+    errors.push('Stale xl/calcChain.xml remained in output workbook.');
+  }
+  const calcPrAttrs = calcPrEl ? parseXmlAttrs(calcPrEl.attrsRaw) : {};
+  if (calcPrAttrs.fullCalcOnLoad !== '1') {
+    calcChainConsistent = false;
+    errors.push('xl/workbook.xml <calcPr> missing fullCalcOnLoad="1".');
+  }
+
+  for (const s of outSheets) {
+    const sheetInfo = params.sourceModels.get(s.targetPath);
+    if (!sheetInfo?.cls.isPlanSheet) continue;
+    const sheetXml = await outZip.file(s.targetPath)?.async('string');
+    if (!sheetXml) continue;
+
+    const xmlErr = validateXmlWellFormedSyntax(sheetXml);
+    if (xmlErr) {
+      layoutUnchanged = false;
+      errors.push(`Malformed XML in ${s.targetPath}: ${xmlErr}`);
+      continue;
+    }
+
+    const parsedOut = parseWorksheetXmlModel(sheetXml, params.sharedStrings);
+    const outMasters = new Set<string>();
+    for (const c of parsedOut.cellMap.values()) {
+      if (!c.hasFormula) continue;
+      const fa = parseXmlAttrs(c.formulaAttrsRaw);
+      if (fa.t === 'shared' && fa.si !== undefined && c.formulaText) {
+        outMasters.add(fa.si);
+      }
+    }
+    for (const c of parsedOut.cellMap.values()) {
+      if (!c.hasFormula) continue;
+      const fa = parseXmlAttrs(c.formulaAttrsRaw);
+      if (fa.t === 'shared' && !c.formulaText && (!fa.si || !outMasters.has(fa.si))) {
+        formulasAndFormattingUnchanged = false;
+        errors.push(`Orphaned shared formula at ${c.ref} on "${s.name}".`);
         break;
+      }
+    }
+  }
+
+  const coreXmlPaths = ['[Content_Types].xml', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels'];
+  for (const xp of coreXmlPaths) {
+    const content = await outZip.file(xp)?.async('string');
+    if (content) {
+      const xmlErr = validateXmlWellFormedSyntax(content);
+      if (xmlErr) {
+        layoutUnchanged = false;
+        errors.push(`Malformed XML in ${xp}: ${xmlErr}`);
+      }
+    }
+  }
+
+  const relsList: Array<{ path: string; zipObj: JSZip.JSZipObject }> = [];
+  outZip.forEach((rp, obj) => {
+    if (!obj.dir && rp.endsWith('.rels')) relsList.push({ path: rp, zipObj: obj });
+  });
+  for (const rf of relsList) {
+    const ownerPath = rf.path.replace(/\/_rels\//, '/').replace(/^_rels\//, '').replace(/\.rels$/, '');
+    const rXml = await rf.zipObj.async('string');
+    const relErr = validateXmlWellFormedSyntax(rXml);
+    if (relErr) {
+      calcChainConsistent = false;
+      errors.push(`Malformed XML in ${rf.path}: ${relErr}`);
+      continue;
+    }
+    for (const relEl of findAllElements(rXml, 'Relationship')) {
+      const attrs = parseXmlAttrs(relEl.attrsRaw);
+      if (attrs.TargetMode === 'External' || !attrs.Target) continue;
+      const resolvedTarget = normalizeOoxmlTargetPath(ownerPath, attrs.Target);
+      if (resolvedTarget && !outZip.file(resolvedTarget)) {
+        calcChainConsistent = false;
+        errors.push(`Dangling OOXML relationship in ${rf.path} -> "${resolvedTarget}".`);
       }
     }
   }
@@ -3030,7 +3757,6 @@ export async function splitMasterPlanWorkbookExact(
 
   const isXlsm = /\.xlsm$/i.test(sourceFileName.trim());
   const ext: 'xlsx' | 'xlsm' = isXlsm ? 'xlsm' : 'xlsx';
-  const calcChainXml = (await sourceZip.file('xl/calcChain.xml')?.async('string')) || null;
 
   const results = {} as Record<SplitFactoryTarget, FactorySplitResult>;
 
@@ -3049,8 +3775,6 @@ export async function splitMasterPlanWorkbookExact(
     await Promise.all(copyPromises);
 
     const rewriteStatsByPath = new Map<string, SheetRewriteOutcome>();
-    const clearedBySheetId = new Map<string, Set<string>>();
-    const relocatedMapBySheetId = new Map<string, Map<string, string>>();
     const expectedPrintBoundsByPath = new Map<string, ComputedSheetPrintBounds>();
     const workbookPrintEntries: ComputedSheetPrintBounds[] = [];
 
@@ -3061,6 +3785,8 @@ export async function splitMasterPlanWorkbookExact(
     let firstGlobalHeaderRows: number[] = [];
     let firstOriginalRowRange: { startRow: number; endRow: number } | null = null;
     let firstRelocatedRowRange: { startRow: number; endRow: number } | null = null;
+
+    const removedPartCandidates = new Set<string>();
 
     for (let sheetIdx = 0; sheetIdx < sheetEntries.length; sheetIdx++) {
       const entry = sheetEntries[sheetIdx];
@@ -3074,7 +3800,7 @@ export async function splitMasterPlanWorkbookExact(
 
       const printBounds = computeRelocatedPrintBoundsForSheet({
         sheetName: entry.name,
-        localSheetId: sheetIdx,
+        localSheetId: entry.sheetIndex,
         outcome,
       });
 
@@ -3082,9 +3808,14 @@ export async function splitMasterPlanWorkbookExact(
       workbookPrintEntries.push(printBounds);
 
       rewriteStatsByPath.set(entry.targetPath, outcome);
-      clearedBySheetId.set(entry.sheetId, outcome.clearedCellRefs);
-      relocatedMapBySheetId.set(entry.sheetId, outcome.relocatedCellRefsMap);
       outZip.file(entry.targetPath, xmlWithPrintSetup);
+
+      await cleanSheetRelsAndCommentsForModifiedSheet({
+        outZip,
+        sheetTargetPath: entry.targetPath,
+        outcome,
+        removedPartCandidates,
+      });
 
       totalPreservedCells += outcome.preservedCellsCount;
       totalClearedCells += outcome.clearedCellsCount;
@@ -3107,22 +3838,14 @@ export async function splitMasterPlanWorkbookExact(
       }
     }
 
-    if (workbookPrintEntries.length > 0) {
-      const updatedWorkbookXml = upsertWorkbookPrintDefinedNames(
-        workbookXml,
-        workbookPrintEntries
-      );
-      outZip.file('xl/workbook.xml', updatedWorkbookXml);
-    }
+    const updatedWorkbookXml = upsertWorkbookPrintDefinedNames(
+      workbookXml,
+      workbookPrintEntries
+    );
+    outZip.file('xl/workbook.xml', updatedWorkbookXml);
 
-    if (calcChainXml && relocatedMapBySheetId.size > 0) {
-      const updatedCalcChain = relocateCalcChainXml(
-        calcChainXml,
-        relocatedMapBySheetId,
-        clearedBySheetId
-      );
-      outZip.file('xl/calcChain.xml', updatedCalcChain);
-    }
+    await stripCalcChainFromPackage(outZip);
+    await pruneUnreferencedPartsAndContentTypes(outZip, removedPartCandidates);
 
     const outBuffer = await outZip.generateAsync({
       type: 'uint8array',
