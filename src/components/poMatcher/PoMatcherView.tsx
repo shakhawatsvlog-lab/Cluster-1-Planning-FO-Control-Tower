@@ -9,6 +9,7 @@ import {
   Download,
   Eye,
   FileSpreadsheet,
+  GitCompare,
   GitFork,
   Globe,
   Image as ImageIcon,
@@ -28,6 +29,8 @@ import {
 } from 'lucide-react';
 import { apiUrl } from '../../lib/apiBase.ts';
 import { copyTextWithFallback } from '../AppLinkModal.tsx';
+import { DcReconciliationView } from './DcReconciliationView.tsx';
+import { DC_RECONCILE_COPY } from './dcReconcileTypes.ts';
 import {
   buildFactorySummaries,
   createSampleMatcherBundle,
@@ -184,7 +187,17 @@ export function PoMatcherView({
   onBackToPortal,
 }: PoMatcherViewProps) {
   const [lang, setLang] = useState<PoMatcherLang>('en');
+  const [sheetLensMode, setSheetLensMode] = useState<'lookup' | 'dc_reconcile'>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('mode') === 'reconcile' || window.location.hash === '#reconcile') {
+        return 'dc_reconcile';
+      }
+    }
+    return 'lookup';
+  });
   const copy = PO_MATCHER_COPY[lang];
+  const dcCopy = DC_RECONCILE_COPY[lang];
 
   const [workbooks, setWorkbooks] = useState<FactoryWorkbookFile[]>([]);
   const [sourceImages, setSourceImages] = useState<SourceImageFile[]>([]);
@@ -866,40 +879,84 @@ export function PoMatcherView({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={handleLoadSampleData}
-              className="min-h-[44px] px-3 rounded-xl border border-emerald-300/90 bg-emerald-50/80 hover:bg-emerald-100/80 text-emerald-900 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-              <span>{copy.loadSampleBtn}</span>
-            </button>
+            {sheetLensMode === 'lookup' && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleLoadSampleData}
+                  className="min-h-[44px] px-3 rounded-xl border border-emerald-300/90 bg-emerald-50/80 hover:bg-emerald-100/80 text-emerald-900 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                  <span>{copy.loadSampleBtn}</span>
+                </button>
 
-            {(workbooks.length > 0 || sourceRecords.length > 0 || sourceImages.length > 0) && (
-              <button
-                type="button"
-                onClick={handleClearAll}
-                className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-rose-50 hover:border-rose-300 text-slate-700 hover:text-rose-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">{copy.clearAllBtn}</span>
-              </button>
+                {(workbooks.length > 0 || sourceRecords.length > 0 || sourceImages.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={handleClearAll}
+                    className="min-h-[44px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-rose-50 hover:border-rose-300 text-slate-700 hover:text-rose-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden sm:inline">{copy.clearAllBtn}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={results.length === 0}
+                  onClick={() => exportMatchedResultsWorkbook(results, factorySummaries)}
+                  className="min-h-[44px] px-3.5 rounded-xl bg-gradient-to-r from-emerald-700 to-teal-600 hover:from-emerald-800 hover:to-teal-700 disabled:opacity-45 disabled:pointer-events-none text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm cursor-pointer transition-all"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  <span>{copy.exportExcelBtn}</span>
+                </button>
+              </>
             )}
-
-            <button
-              type="button"
-              disabled={results.length === 0}
-              onClick={() => exportMatchedResultsWorkbook(results, factorySummaries)}
-              className="min-h-[44px] px-3.5 rounded-xl bg-gradient-to-r from-emerald-700 to-teal-600 hover:from-emerald-800 hover:to-teal-700 disabled:opacity-45 disabled:pointer-events-none text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm cursor-pointer transition-all"
-            >
-              <Download className="w-4 h-4 shrink-0" />
-              <span>{copy.exportExcelBtn}</span>
-            </button>
           </div>
         </div>
       </header>
 
       <main className="relative z-10 flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5 sm:space-y-6">
+        {/* SheetLens Feature Mode Switcher */}
+        <div
+          role="tablist"
+          aria-label="SheetLens Feature Mode"
+          className="inline-flex flex-wrap items-center gap-1.5 rounded-2xl border border-slate-200/90 bg-white/90 p-1.5 shadow-xs"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sheetLensMode === 'lookup'}
+            onClick={() => setSheetLensMode('lookup')}
+            className={`min-h-[40px] px-4 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap ${
+              sheetLensMode === 'lookup'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-950 hover:bg-slate-100/80'
+            }`}
+          >
+            <Layers className="w-4 h-4 shrink-0" />
+            <span>{dcCopy.modeLookupLabel}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sheetLensMode === 'dc_reconcile'}
+            onClick={() => setSheetLensMode('dc_reconcile')}
+            className={`min-h-[40px] px-4 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap ${
+              sheetLensMode === 'dc_reconcile'
+                ? 'bg-gradient-to-r from-emerald-700 to-teal-600 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-950 hover:bg-emerald-50/70'
+            }`}
+          >
+            <GitCompare className="w-4 h-4 shrink-0" />
+            <span>{dcCopy.modeReconcileLabel}</span>
+          </button>
+        </div>
+
+        {sheetLensMode === 'dc_reconcile' ? (
+          <DcReconciliationView lang={lang} />
+        ) : (
+          <>
         {/* Mobile Title + Horizontal Quick-Jump Nav Bar */}
         <div className="space-y-3">
           <div className="sm:hidden">
@@ -2133,6 +2190,8 @@ export function PoMatcherView({
             </button>
           </div>
         </section>
+          </>
+        )}
       </main>
 
       {/* Bottom Footer with exact requested credit */}

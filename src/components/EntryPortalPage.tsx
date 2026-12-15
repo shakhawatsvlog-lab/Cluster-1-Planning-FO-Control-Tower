@@ -580,7 +580,7 @@ export function EntryPortalPage({
                     </li>
                     <li className="flex items-center gap-2">
                       <Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                      <span>Multi-Factory Split Detection &amp; One-Click Excel Result Export</span>
+                      <span>Multi-Factory Split Detection &amp; DC# Size-Wise Reconciliation</span>
                     </li>
                   </ul>
                 </div>

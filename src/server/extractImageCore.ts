@@ -308,3 +308,268 @@ export async function extractPoRecordsFromImageCore(
 
   return { sourceRecords: sanitized };
 }
+
+export interface ExtractedDcSizeCell {
+  size: string;
+  qty: number;
+}
+
+export interface ExtractedDcSlipRow {
+  factoryName: string;
+  pgNumber: string;
+  date: string;
+  dcNumber: string;
+  cells: ExtractedDcSizeCell[];
+  confidence: 'high' | 'medium' | 'low';
+  needsReview: boolean;
+  uncertainReason: string;
+}
+
+export interface ExtractDcImageResponse {
+  factoryName: string;
+  pgNumber: string;
+  yearHint: string;
+  sizeHeadings: string[];
+  rows: ExtractedDcSlipRow[];
+}
+
+function parseDcOcrJson(rawText: string): Partial<ExtractDcImageResponse> | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const candidates = [trimmed];
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  if (fenced?.[1]) {
+    candidates.push(fenced[1].trim());
+  }
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+  for (const cand of candidates) {
+    try {
+      return JSON.parse(cand) as Partial<ExtractDcImageResponse>;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+export async function extractDcReconciliationFromImageCore(
+  req: { imageBase64?: unknown; mimeType?: unknown },
+  runtime: { geminiApiKey: string }
+): Promise<ExtractDcImageResponse> {
+  const { cleanBase64, mimeType } = validateImageUploadPayload(req);
+
+  const apiKey = (runtime.geminiApiKey || '').trim();
+  if (!apiKey) {
+    throw new ExtractImageValidationError(
+      'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in Settings > Secrets to enable AI photo OCR.',
+      503
+    );
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const prompt = [
+    'Read this apparel factory production summary / DC# register / cutting-sewing slip screenshot carefully.',
+    'Extract Factory name, PG#, Date, DC#, and every size-wise integer quantity independently.',
+    'Rules:',
+    '1. `factoryName` & `pgNumber`: Extract the sheet-level Factory (e.g. "ALEX 9") and PG# (e.g. "PG#36635" or "36635"). Also populate per-row `factoryName` and `pgNumber` when rows belong to different sections or inherit from the section header above them.',
+    '2. `yearHint`: Extract a 4-digit year if visible anywhere in the image (e.g. "2026"), or "" if absent.',
+    '3. `sizeHeadings`: List every garment size column heading exactly as written in order (for example ["XS-S", "M-L", "XL-XXL"] or ["S", "M", "L", "XL"]). Do NOT include "Total" as a size.',
+    '4. `dcNumber`: Preserve exact DC# characters and leading zeros (e.g. "#0031" or "0031").',
+    '5. `date`: Extract the date text exactly as shown (e.g. "20-Oct", "20/10/2026", "2026-10-20"). If a date cell is merged above multiple DC# rows, repeat it for those rows.',
+    '6. `cells`: For each row, return { "size": "<exact heading>", "qty": <integer> } for every size column.',
+    '7. `confidence` and `needsReview`: Mark `confidence` as "low" or "medium" and `needsReview: true` with a short `uncertainReason` whenever any DC#, date, or quantity is blurry, handwritten ambiguously, clipped, or overwritten. Never guess silently.',
+  ].join('\n');
+
+  const responseSchema = {
+    type: 'object',
+    properties: {
+      factoryName: { type: 'string', description: 'Primary factory name if shown, or empty string.' },
+      pgNumber: { type: 'string', description: 'Primary PG# if shown, or empty string.' },
+      yearHint: { type: 'string', description: '4-digit year if visible anywhere in image, else "".' },
+      sizeHeadings: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Ordered garment size column headings detected in the table.',
+      },
+      rows: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            factoryName: { type: 'string' },
+            pgNumber: { type: 'string' },
+            date: { type: 'string' },
+            dcNumber: { type: 'string' },
+            cells: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  size: { type: 'string' },
+                  qty: { type: 'integer' },
+                },
+                required: ['size', 'qty'],
+              },
+            },
+            confidence: {
+              type: 'string',
+              enum: ['high', 'medium', 'low'],
+            },
+            needsReview: { type: 'boolean' },
+            uncertainReason: { type: 'string' },
+          },
+          required: ['factoryName', 'pgNumber', 'date', 'dcNumber', 'cells', 'confidence', 'needsReview', 'uncertainReason'],
+        },
+      },
+    },
+    required: ['factoryName', 'pgNumber', 'yearHint', 'sizeHeadings', 'rows'],
+  };
+
+  let rawText = '';
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType,
+            data: cleanBase64,
+          },
+          {
+            type: 'text',
+            text: prompt,
+          },
+        ],
+        generation_config: {
+          thinking_level: 'low',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: responseSchema,
+        },
+        store: false,
+      });
+      rawText = (interaction.output_text ?? '').trim();
+      break;
+    } catch (err) {
+      lastError = err;
+      const errText = err instanceof Error ? err.message : String(err);
+      const isTransient = /\b(503|502|504|unavailable|high demand|overloaded|timed?\s*out|abort)\b/i.test(errText);
+      if (!isTransient || attempt >= 1) {
+        let parsedMsg = errText;
+        try {
+          const jsonErr = JSON.parse(errText) as { error?: { message?: string } };
+          if (jsonErr?.error?.message) parsedMsg = jsonErr.error.message;
+        } catch {
+          // keep raw errText
+        }
+        throw new Error(parsedMsg);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+  }
+
+  if (!rawText) {
+    if (lastError instanceof Error) throw lastError;
+    throw new Error('Gemini OCR did not return a readable response.');
+  }
+
+  const parsed = parseDcOcrJson(rawText);
+  if (!parsed || !Array.isArray(parsed.rows)) {
+    return {
+      factoryName: '',
+      pgNumber: '',
+      yearHint: '',
+      sizeHeadings: [],
+      rows: [],
+    };
+  }
+
+  const topFactory = typeof parsed.factoryName === 'string' ? parsed.factoryName.trim().slice(0, 60) : '';
+  const topPg = typeof parsed.pgNumber === 'string' ? parsed.pgNumber.trim().slice(0, 60) : '';
+  const yearHint =
+    typeof parsed.yearHint === 'string' && /^\d{4}$/.test(parsed.yearHint.trim())
+      ? parsed.yearHint.trim()
+      : '';
+
+  const sizeHeadings = Array.isArray(parsed.sizeHeadings)
+    ? parsed.sizeHeadings
+        .map((s) => (typeof s === 'string' ? s.trim().toUpperCase().slice(0, 24) : ''))
+        .filter(Boolean)
+    : [];
+  const headingSet = new Set(sizeHeadings);
+
+  const sanitizedRows: ExtractedDcSlipRow[] = [];
+  for (const item of parsed.rows.slice(0, 400)) {
+    if (!item || typeof item !== 'object') continue;
+    const dcNumber = typeof item.dcNumber === 'string' ? item.dcNumber.trim().slice(0, 60) : '';
+    const date = typeof item.date === 'string' ? item.date.trim().slice(0, 40) : '';
+    const rowFactory =
+      (typeof item.factoryName === 'string' ? item.factoryName.trim().slice(0, 60) : '') || topFactory;
+    const rowPg =
+      (typeof item.pgNumber === 'string' ? item.pgNumber.trim().slice(0, 60) : '') || topPg;
+
+    const cells: ExtractedDcSizeCell[] = [];
+    if (Array.isArray(item.cells)) {
+      for (const cell of item.cells.slice(0, 40)) {
+        if (!cell || typeof cell !== 'object') continue;
+        const size = typeof cell.size === 'string' ? cell.size.trim().toUpperCase().slice(0, 24) : '';
+        if (!size) continue;
+        const qty =
+          typeof cell.qty === 'number' && Number.isFinite(cell.qty) && cell.qty >= 0
+            ? Math.round(cell.qty)
+            : 0;
+        cells.push({ size, qty });
+        if (!headingSet.has(size)) {
+          headingSet.add(size);
+          sizeHeadings.push(size);
+        }
+      }
+    }
+
+    if (!dcNumber && cells.length === 0) continue;
+
+    const confRaw = typeof item.confidence === 'string' ? item.confidence.toLowerCase() : 'medium';
+    const confidence: 'high' | 'medium' | 'low' =
+      confRaw === 'high' || confRaw === 'low' ? confRaw : 'medium';
+    const needsReview = Boolean(item.needsReview) || confidence === 'low' || !dcNumber;
+    const uncertainReason =
+      typeof item.uncertainReason === 'string' ? item.uncertainReason.trim().slice(0, 160) : '';
+
+    sanitizedRows.push({
+      factoryName: rowFactory,
+      pgNumber: rowPg,
+      date,
+      dcNumber,
+      cells,
+      confidence,
+      needsReview,
+      uncertainReason,
+    });
+  }
+
+  return {
+    factoryName: topFactory,
+    pgNumber: topPg,
+    yearHint,
+    sizeHeadings,
+    rows: sanitizedRows,
+  };
+}
+
