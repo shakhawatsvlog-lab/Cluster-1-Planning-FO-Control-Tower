@@ -37,8 +37,8 @@ import {
   normalizeDcKey,
   normalizeFactoryKey,
   normalizeReconcileDate,
-  parseFactoryDcSummaryWorkbookBuffer,
-  parseSourceDcWorkbookBuffer,
+  parseFactoryDcSummaryWorkbookBufferAsync,
+  parseSourceDcWorkbookBufferAsync,
   runDcSizeReconciliation,
   suggestSizeMappings,
   toExcelColName,
@@ -387,7 +387,7 @@ export function DcReconciliationView({ lang }: DcReconciliationViewProps) {
       for (const file of files) {
         const ab = await file.arrayBuffer();
         const id = `dc-wb-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const wb = parseFactoryDcSummaryWorkbookBuffer(ab, file.name, id);
+        const wb = await parseFactoryDcSummaryWorkbookBufferAsync(ab, file.name, id);
         parsedList.push(wb);
       }
 
@@ -552,7 +552,7 @@ export function DcReconciliationView({ lang }: DcReconciliationViewProps) {
           for (const file of excelFiles) {
             const ab = await file.arrayBuffer();
             const id = `dc-src-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-            const parsed = parseSourceDcWorkbookBuffer(ab, file.name, id);
+            const parsed = await parseSourceDcWorkbookBufferAsync(ab, file.name, id);
             allParsed.push(...parsed.records);
             for (const s of parsed.sizeColumns) sizeSet.add(s);
           }

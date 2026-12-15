@@ -237,60 +237,61 @@ function readWorkbookSafely(buffer: ArrayBuffer): XLSX.WorkBook {
 }
 
 function worksheetToRawGrid(sheet: XLSX.WorkSheet): string[][] {
-  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-    header: 1,
-    defval: '',
-    blankrows: false,
-    raw: false,
-  });
+  if (!sheet || sheet['!type'] === 'chart') return [];
 
-  // Also propagate horizontal/vertical merged cell top-left display values onto a copy for accurate PO/Final insp. reading
-  const merges = Array.isArray(sheet['!merges']) ? sheet['!merges'] : [];
-  const rows: string[][] = matrix.map((r) =>
-    Array.isArray(r) ? r.map((cell) => formatCellValue(cell)) : []
+  // Scan populated cells directly so Excel Online stale/missing/XFD dimensions never truncate or bloat the grid
+  const addrRe = /^[A-Z]{1,3}\d{1,7}$/;
+  const populated: Array<{ r: number; c: number; text: string }> = [];
+  let maxRow = -1;
+  let maxCol = -1;
+
+  for (const key of Object.keys(sheet)) {
+    if (key.startsWith('!') || !addrRe.test(key)) continue;
+    const cellObj = sheet[key] as XLSX.CellObject | undefined;
+    if (!cellObj) continue;
+    const text = formatCellValue(cellObj.w ?? cellObj.v ?? '');
+    if (!text) continue;
+    let decoded: XLSX.CellAddress;
+    try {
+      decoded = XLSX.utils.decode_cell(key);
+    } catch {
+      continue;
+    }
+    if (decoded.r < 0 || decoded.c < 0 || decoded.r >= 100_000 || decoded.c >= 512) continue;
+    if (decoded.r > maxRow) maxRow = decoded.r;
+    if (decoded.c > maxCol) maxCol = decoded.c;
+    populated.push({ r: decoded.r, c: decoded.c, text });
+  }
+
+  if (maxRow < 0 || maxCol < 0) return [];
+
+  const dense: string[][] = Array.from({ length: maxRow + 1 }, () =>
+    new Array<string>(maxCol + 1).fill('')
   );
+  for (const { r, c, text } of populated) {
+    dense[r][c] = text;
+  }
 
-  if (merges.length > 0 && rows.length > 0) {
-    // Convert sheet ref range if needed so row indices align with dense matrix
-    const rangeRef = sheet['!ref'];
-    if (rangeRef) {
-      const decoded = XLSX.utils.decode_range(rangeRef);
-      const dense: string[][] = [];
-      for (let r = decoded.s.r; r <= decoded.e.r; r++) {
-        const line: string[] = [];
-        let hasAny = false;
-        for (let c = decoded.s.c; c <= decoded.e.c; c++) {
-          const addr = XLSX.utils.encode_cell({ r, c });
-          const cellObj = sheet[addr] as XLSX.CellObject | undefined;
-          const text = cellObj
-            ? formatCellValue(cellObj.w ?? cellObj.v ?? '')
-            : '';
-          if (text) hasAny = true;
-          line.push(text);
-        }
-        dense.push(hasAny ? line : line);
-      }
-
-      for (const m of merges) {
-        const topLeft = dense[m.s.r - decoded.s.r]?.[m.s.c - decoded.s.c] || '';
-        if (!topLeft) continue;
-        for (let r = m.s.r; r <= m.e.r; r++) {
-          for (let c = m.s.c; c <= m.e.c; c++) {
-            const rr = r - decoded.s.r;
-            const cc = c - decoded.s.c;
-            if (dense[rr] && !dense[rr][cc]) {
-              dense[rr][cc] = topLeft;
-            }
-          }
+  const merges = Array.isArray(sheet['!merges']) ? sheet['!merges'] : [];
+  for (const m of merges) {
+    if (!m || !m.s || !m.e) continue;
+    const sr = Math.max(0, m.s.r);
+    const sc = Math.max(0, m.s.c);
+    const er = Math.min(maxRow, m.e.r);
+    const ec = Math.min(maxCol, m.e.c);
+    if (sr > maxRow || sc > maxCol || er < sr || ec < sc) continue;
+    const topLeft = dense[sr]?.[sc] || '';
+    if (!topLeft) continue;
+    for (let r = sr; r <= er; r++) {
+      for (let c = sc; c <= ec; c++) {
+        if (!dense[r][c]) {
+          dense[r][c] = topLeft;
         }
       }
-
-      // Drop completely empty trailing/leading rows cleanly
-      return dense.filter((line) => line.some((c) => c.trim().length > 0));
     }
   }
 
-  return rows;
+  return dense.filter((line) => line.some((c) => c.trim().length > 0));
 }
 
 export function parseFactoryWorkbookBuffer(params: {

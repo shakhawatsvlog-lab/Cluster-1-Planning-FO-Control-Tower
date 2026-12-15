@@ -30,6 +30,7 @@ import {
 import { apiUrl } from '../../lib/apiBase.ts';
 import { copyTextWithFallback } from '../AppLinkModal.tsx';
 import { DcReconciliationView } from './DcReconciliationView.tsx';
+import { MasterPlanSplitterView } from './MasterPlanSplitterView.tsx';
 import { DC_RECONCILE_COPY } from './dcReconcileTypes.ts';
 import {
   buildFactorySummaries,
@@ -187,11 +188,15 @@ export function PoMatcherView({
   onBackToPortal,
 }: PoMatcherViewProps) {
   const [lang, setLang] = useState<PoMatcherLang>('en');
-  const [sheetLensMode, setSheetLensMode] = useState<'lookup' | 'dc_reconcile'>(() => {
+  const [sheetLensMode, setSheetLensMode] = useState<'lookup' | 'dc_reconcile' | 'plan_splitter'>(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
-      if (params.get('mode') === 'reconcile' || window.location.hash === '#reconcile') {
+      const modeParam = params.get('mode');
+      if (modeParam === 'reconcile' || window.location.hash === '#reconcile') {
         return 'dc_reconcile';
+      }
+      if (modeParam === 'splitter' || modeParam === 'plan_splitter' || window.location.hash === '#splitter') {
+        return 'plan_splitter';
       }
     }
     return 'lookup';
@@ -951,10 +956,28 @@ export function PoMatcherView({
             <GitCompare className="w-4 h-4 shrink-0" />
             <span>{dcCopy.modeReconcileLabel}</span>
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={sheetLensMode === 'plan_splitter'}
+            onClick={() => setSheetLensMode('plan_splitter')}
+            className={`min-h-[40px] px-4 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap ${
+              sheetLensMode === 'plan_splitter'
+                ? 'bg-gradient-to-r from-[#0a1633] via-[#102652] to-[#0891b2] text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-950 hover:bg-cyan-50/70'
+            }`}
+          >
+            <FileSpreadsheet className="w-4 h-4 shrink-0" />
+            <span>
+              {lang === 'bn' ? 'মাস্টার প্ল্যান স্প্লিটার' : 'Master Plan Splitter'}
+            </span>
+          </button>
         </div>
 
         {sheetLensMode === 'dc_reconcile' ? (
           <DcReconciliationView lang={lang} />
+        ) : sheetLensMode === 'plan_splitter' ? (
+          <MasterPlanSplitterView lang={lang} />
         ) : (
           <>
         {/* Mobile Title + Horizontal Quick-Jump Nav Bar */}

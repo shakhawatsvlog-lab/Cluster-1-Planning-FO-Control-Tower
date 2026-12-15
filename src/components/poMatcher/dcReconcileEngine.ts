@@ -1,3 +1,4 @@
+import ExcelJS from 'exceljs';
 import * as XLSX from 'xlsx';
 import {
   extractPgFromSheetName,
@@ -613,12 +614,25 @@ interface DetectedTableBlock {
 
 function detectHeaderBlocksOnRow(
   rawRows: string[][],
-  rowIdx: number
+  rowIdx: number,
+  hiddenCols: Set<number> = new Set()
 ): DetectedTableBlock[] {
   const row = rawRows[rowIdx] || [];
+  const nextRow = rawRows[rowIdx + 1] || [];
   const dcColCandidates: number[] = [];
   for (let c = 0; c < row.length; c++) {
     if (isDcHeader(row[c] || '')) {
+      // If column is hidden AND contains no populated cells anywhere below, skip ghost hidden header
+      if (hiddenCols.has(c)) {
+        let hasVisibleOrData = false;
+        for (let rCheck = rowIdx + 1; rCheck < Math.min(rawRows.length, rowIdx + 15); rCheck++) {
+          if ((rawRows[rCheck]?.[c] || '').trim()) {
+            hasVisibleOrData = true;
+            break;
+          }
+        }
+        if (!hasVisibleOrData) continue;
+      }
       dcColCandidates.push(c);
     }
   }
@@ -627,7 +641,8 @@ function detectHeaderBlocksOnRow(
   const blocks: DetectedTableBlock[] = [];
   for (let idx = 0; idx < dcColCandidates.length; idx++) {
     const dcCol = dcColCandidates[idx];
-    const prevBlockEnd = idx > 0 ? blocks[idx - 1].colEnd + 1 : 0;
+    const lastBlock = blocks.length > 0 ? blocks[blocks.length - 1] : undefined;
+    const prevBlockEnd = lastBlock ? lastBlock.colEnd + 1 : 0;
     const nextDcCol = idx + 1 < dcColCandidates.length ? dcColCandidates[idx + 1] : row.length;
 
     // Scan left from dcCol for Date / Factory / PG columns belonging to this block
@@ -657,6 +672,30 @@ function detectHeaderBlocksOnRow(
       }
     }
 
+    // Check if rowIdx + 1 is a 2-row sub-header (e.g., rowIdx has merged "Size" and rowIdx + 1 has "XS-S | M-L | XL-XXL")
+    const nextRowDcCell = (nextRow[dcCol] || '').trim();
+    const isSubHeaderCandidate =
+      nextRow.length > 0 &&
+      (!nextRowDcCell || isDcHeader(nextRowDcCell)) &&
+      (() => {
+        let subSizeHits = 0;
+        for (let c = dcCol + 1; c < nextDcCol; c++) {
+          const subHdr = (nextRow[c] || '').trim();
+          if (subHdr && isLikelySizeColumnHeader(subHdr)) subSizeHits++;
+        }
+        return subSizeHits >= 2;
+      })();
+
+    const effectiveHeaderRowIdx = isSubHeaderCandidate ? rowIdx + 1 : rowIdx;
+    const getHeaderText = (c: number): string => {
+      const top = (row[c] || '').trim();
+      const sub = isSubHeaderCandidate ? (nextRow[c] || '').trim() : '';
+      if (sub && (!top || /^(size|sizes|size\s*wise|qty|quantity|breakdown)$/i.test(top) || isLikelySizeColumnHeader(sub))) {
+        return sub;
+      }
+      return top || sub;
+    };
+
     // Scan right from dcCol for Size columns & Total column
     let colEnd = dcCol;
     let dateCol = -1;
@@ -666,7 +705,7 @@ function detectHeaderBlocksOnRow(
     const sizeCols: Array<{ colIndex: number; sizeLabel: string }> = [];
 
     for (let c = colStart; c < dcCol; c++) {
-      const hdr = (row[c] || '').trim();
+      const hdr = getHeaderText(c);
       if (dateCol < 0 && isDateHeader(hdr)) dateCol = c;
       if (factoryCol < 0 && isFactoryHeader(hdr)) factoryCol = c;
       if (pgCol < 0 && isPgHeader(hdr)) pgCol = c;
@@ -675,7 +714,7 @@ function detectHeaderBlocksOnRow(
     let seenSizeOrQty = false;
     let emptyRight = 0;
     for (let c = dcCol + 1; c < nextDcCol; c++) {
-      const hdr = (row[c] || '').trim();
+      const hdr = getHeaderText(c);
       if (!hdr) {
         emptyRight++;
         if (emptyRight >= 1 && seenSizeOrQty) break;
@@ -737,10 +776,10 @@ function detectHeaderBlocksOnRow(
         break;
       }
 
-      // Unknown column inside size area: if next rows hold integers here and it is short (<= 8 chars), treat as custom size column
-      if (hdr.length <= 10 && !seenSizeOrQty || (hdr.length <= 10 && totalCol < 0)) {
+      // Unknown column inside size area: if next rows hold integers here and it is short (<= 10 chars), treat as custom size column
+      if ((hdr.length <= 10 && !seenSizeOrQty) || (hdr.length <= 10 && totalCol < 0)) {
         let numericDataCount = 0;
-        for (let rTest = rowIdx + 1; rTest < Math.min(rawRows.length, rowIdx + 8); rTest++) {
+        for (let rTest = effectiveHeaderRowIdx + 1; rTest < Math.min(rawRows.length, effectiveHeaderRowIdx + 8); rTest++) {
           if (hasNumericValue(rawRows[rTest]?.[c])) numericDataCount++;
         }
         if (numericDataCount > 0) {
@@ -755,7 +794,7 @@ function detectHeaderBlocksOnRow(
 
     if (sizeCols.length > 0 || totalCol >= 0) {
       blocks.push({
-        headerRowIndex: rowIdx,
+        headerRowIndex: effectiveHeaderRowIdx,
         colStart,
         colEnd,
         dateCol,
@@ -782,7 +821,7 @@ function inferBlockContextAbove(
   let factoryName = '';
   let pgNumber = '';
 
-  for (let r = headerRowIdx - 1; r >= Math.max(0, headerRowIdx - 7); r--) {
+  for (let r = headerRowIdx - 1; r >= Math.max(0, headerRowIdx - 8); r--) {
     const row = rawRows[r] || [];
     // Check columns inside this block span first (narrowing avoids bleeding from side-by-side blocks)
     const spanText: string[] = [];
@@ -821,55 +860,346 @@ function isSummaryFooterLabel(text: string): boolean {
   );
 }
 
+const CELL_ADDR_RE = /^[A-Z]{1,3}\d{1,7}$/;
+const MAX_SAFE_GRID_ROWS = 100_000;
+const MAX_SAFE_GRID_COLS = 512;
+
+function isCellDateFormatted(cell: XLSX.CellObject): boolean {
+  if (cell.t === 'd') return true;
+  if (cell.t !== 'n' || typeof cell.v !== 'number') return false;
+  if (cell.z && typeof cell.z === 'string') {
+    try {
+      if (XLSX.SSF.is_date(cell.z)) return true;
+    } catch {
+      // ignore invalid format pattern
+    }
+  }
+  if (typeof cell.w === 'string') {
+    const w = cell.w.trim();
+    if (
+      w &&
+      cell.v >= 25000 &&
+      cell.v <= 65000 &&
+      (/^\d{1,4}[\-\/\.]\d{1,2}[\-\/\.]\d{1,4}$/.test(w) ||
+        /^\d{1,2}[\s\-\/][A-Za-z]{3,9}(?:[\s\-\/,]+\d{2,4})?$/.test(w) ||
+        /^[A-Za-z]{3,9}[\s\-\/]\d{1,2}(?:[\s\-\/,]+\d{2,4})?$/.test(w))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function excelSerialToUtcDate(serial: number, is1904: boolean): Date | null {
+  try {
+    const parsed = XLSX.SSF.parse_date_code(serial, { date1904: is1904 });
+    if (parsed && parsed.y >= 1900 && parsed.m >= 1 && parsed.m <= 12 && parsed.d >= 1 && parsed.d <= 31) {
+      return new Date(Date.UTC(parsed.y, parsed.m - 1, parsed.d));
+    }
+  } catch {
+    // fallback below
+  }
+  return null;
+}
+
 function expandWorksheetGrid(
   ws: XLSX.WorkSheet,
-  yearContextFallback = ''
-): { rawGrid: unknown[][]; strRows: string[][]; yearContext: string } {
-  const rawGrid = XLSX.utils.sheet_to_json<unknown[]>(ws, {
-    header: 1,
-    defval: '',
-    raw: true,
-  });
+  yearContextFallback = '',
+  is1904 = false
+): { rawGrid: unknown[][]; strRows: string[][]; yearContext: string; hiddenCols: Set<number> } {
+  const hiddenCols = new Set<number>();
+  if (Array.isArray(ws['!cols'])) {
+    for (let c = 0; c < ws['!cols'].length; c++) {
+      if (ws['!cols'][c]?.hidden) hiddenCols.add(c);
+    }
+  }
 
-  // Expand Excel merged cells across their exact [s..e] span
+  // Scan populated cells directly so missing/shrunk/bloated Excel Online <dimension> refs never break parsing
+  const populatedCells: Array<{ r: number; c: number; cell: XLSX.CellObject }> = [];
+  let maxRow = -1;
+  let maxCol = -1;
+
+  for (const key of Object.keys(ws)) {
+    if (key.startsWith('!') || !CELL_ADDR_RE.test(key)) continue;
+    const cell = ws[key] as XLSX.CellObject | undefined;
+    if (!cell) continue;
+    const hasV = cell.v !== undefined && cell.v !== null && cell.v !== '';
+    const hasW = typeof cell.w === 'string' && cell.w.trim() !== '';
+    if (!hasV && !hasW) continue;
+
+    let decoded: XLSX.CellAddress;
+    try {
+      decoded = XLSX.utils.decode_cell(key);
+    } catch {
+      continue;
+    }
+    if (
+      decoded.r < 0 ||
+      decoded.c < 0 ||
+      decoded.r >= MAX_SAFE_GRID_ROWS ||
+      decoded.c >= MAX_SAFE_GRID_COLS
+    ) {
+      continue;
+    }
+    if (decoded.r > maxRow) maxRow = decoded.r;
+    if (decoded.c > maxCol) maxCol = decoded.c;
+    populatedCells.push({ r: decoded.r, c: decoded.c, cell });
+  }
+
+  if (maxRow < 0 || maxCol < 0) {
+    return { rawGrid: [], strRows: [], yearContext: yearContextFallback, hiddenCols };
+  }
+
+  const rowCount = maxRow + 1;
+  const colCount = maxCol + 1;
+
+  const rawGrid: unknown[][] = Array.from({ length: rowCount }, () =>
+    new Array<unknown>(colCount).fill('')
+  );
+  const strRows: string[][] = Array.from({ length: rowCount }, () =>
+    new Array<string>(colCount).fill('')
+  );
+
+  for (const { r, c, cell } of populatedCells) {
+    if (cell.t === 'e') {
+      rawGrid[r][c] = '';
+      strRows[r][c] = typeof cell.w === 'string' ? cell.w.trim() : '';
+      continue;
+    }
+
+    if (isCellDateFormatted(cell)) {
+      let dt: Date | null = null;
+      if (cell.v instanceof Date && !Number.isNaN(cell.v.getTime())) {
+        dt = cell.v;
+      } else if (typeof cell.v === 'number') {
+        dt = excelSerialToUtcDate(cell.v, is1904);
+      } else if (typeof cell.v === 'string') {
+        const parsed = normalizeReconcileDate(cell.v, yearContextFallback);
+        if (parsed.dateIso) {
+          const [yy, mm, dd] = parsed.dateIso.split('-').map(Number);
+          dt = new Date(Date.UTC(yy, mm - 1, dd));
+        }
+      }
+
+      if (dt) {
+        rawGrid[r][c] = dt;
+        strRows[r][c] = normalizeReconcileDate(dt).dateDisplay;
+      } else {
+        const fallbackText =
+          typeof cell.w === 'string' && cell.w.trim()
+            ? cell.w.trim()
+            : String(cell.v ?? '').trim();
+        rawGrid[r][c] = fallbackText;
+        strRows[r][c] = fallbackText;
+      }
+      continue;
+    }
+
+    if (cell.t === 'n' && typeof cell.v === 'number') {
+      rawGrid[r][c] = Number.isFinite(cell.v) ? cell.v : '';
+      const wText = typeof cell.w === 'string' ? cell.w.replace(/\r?\n/g, ' ').trim() : '';
+      strRows[r][c] = wText || (Number.isFinite(cell.v) ? String(cell.v) : '');
+      continue;
+    }
+
+    const text = String(cell.v ?? cell.w ?? '')
+      .replace(/\r?\n/g, ' ')
+      .trim();
+    rawGrid[r][c] = text;
+    strRows[r][c] = text;
+  }
+
+  // Expand Excel merged cells safely across clamped populated bounds (ignores Excel Online XFD/1048576 overflows)
   const merges = Array.isArray(ws['!merges']) ? ws['!merges'] : [];
   for (const merge of merges) {
-    const topLeftVal = rawGrid[merge.s.r]?.[merge.s.c];
-    if (topLeftVal === undefined || topLeftVal === null || topLeftVal === '') continue;
-    for (let r = merge.s.r; r <= merge.e.r; r++) {
-      if (!rawGrid[r]) rawGrid[r] = [];
-      for (let c = merge.s.c; c <= merge.e.c; c++) {
+    if (!merge || !merge.s || !merge.e) continue;
+    const sr = Math.max(0, merge.s.r);
+    const sc = Math.max(0, merge.s.c);
+    const er = Math.min(maxRow, merge.e.r);
+    const ec = Math.min(maxCol, merge.e.c);
+    if (sr > maxRow || sc > maxCol || er < sr || ec < sc) continue;
+
+    const topLeftRaw = rawGrid[sr]?.[sc];
+    const topLeftStr = strRows[sr]?.[sc] || '';
+    if ((topLeftRaw === undefined || topLeftRaw === null || topLeftRaw === '') && !topLeftStr) {
+      continue;
+    }
+
+    for (let r = sr; r <= er; r++) {
+      for (let c = sc; c <= ec; c++) {
         if (rawGrid[r][c] === undefined || rawGrid[r][c] === null || rawGrid[r][c] === '') {
-          rawGrid[r][c] = topLeftVal;
+          rawGrid[r][c] = topLeftRaw;
+        }
+        if (!strRows[r][c] && topLeftStr) {
+          strRows[r][c] = topLeftStr;
         }
       }
     }
   }
 
-  const maxCols = rawGrid.reduce((max, row) => Math.max(max, row.length), 0);
   const detectedYear =
     detectYearContextFromSheet(rawGrid, '', '') || yearContextFallback;
 
-  const strRows = rawGrid.map((row) => {
-    const out: string[] = [];
-    for (let c = 0; c < maxCols; c++) {
-      out.push(formatCellValue(row[c], detectedYear));
+  // Re-format any Date strings that lacked year context using the detected sheet year
+  if (detectedYear) {
+    for (let r = 0; r < rowCount; r++) {
+      for (let c = 0; c < colCount; c++) {
+        if (rawGrid[r][c] instanceof Date) {
+          strRows[r][c] = normalizeReconcileDate(rawGrid[r][c], detectedYear).dateDisplay;
+        }
+      }
     }
-    return out;
-  });
+  }
 
-  return { rawGrid, strRows, yearContext: detectedYear };
+  return { rawGrid, strRows, yearContext: detectedYear, hiddenCols };
 }
 
-export function parseFactoryDcSummaryWorkbookBuffer(
-  buffer: ArrayBuffer,
+function readWorkbookSafe(buffer: ArrayBuffer): XLSX.WorkBook {
+  return XLSX.read(new Uint8Array(buffer), {
+    type: 'array',
+    cellDates: false,
+    cellNF: true,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    bookVBA: false,
+  });
+}
+
+function formatNumberWithExcelMask(val: number, numFmt?: string): string {
+  if (!Number.isFinite(val)) return '';
+  if (numFmt && /^0+$/.test(numFmt.trim()) && Number.isInteger(val) && val >= 0) {
+    return String(val).padStart(numFmt.trim().length, '0');
+  }
+  return String(val);
+}
+
+function extractExcelJsCellTextAndMeta(value: ExcelJS.CellValue): {
+  raw: unknown;
+  type: XLSX.ExcelDataType;
+  text: string;
+} {
+  if (value === null || value === undefined) {
+    return { raw: '', type: 's', text: '' };
+  }
+  if (value instanceof Date) {
+    return { raw: value, type: 'd', text: normalizeReconcileDate(value).dateDisplay };
+  }
+  if (typeof value === 'number') {
+    return { raw: value, type: 'n', text: Number.isFinite(value) ? String(value) : '' };
+  }
+  if (typeof value === 'boolean') {
+    return { raw: value, type: 'b', text: value ? 'TRUE' : 'FALSE' };
+  }
+  if (typeof value === 'string') {
+    const t = value.replace(/\r?\n/g, ' ').trim();
+    return { raw: t, type: 's', text: t };
+  }
+  if (typeof value === 'object') {
+    if ('error' in value) {
+      return { raw: '', type: 'e', text: '' };
+    }
+    if ('result' in value) {
+      return extractExcelJsCellTextAndMeta((value as ExcelJS.CellFormulaValue).result ?? '');
+    }
+    if ('richText' in value && Array.isArray((value as ExcelJS.CellRichTextValue).richText)) {
+      const joined = (value as ExcelJS.CellRichTextValue).richText
+        .map((r) => r.text || '')
+        .join('')
+        .replace(/\r?\n/g, ' ')
+        .trim();
+      return { raw: joined, type: 's', text: joined };
+    }
+    if ('text' in value) {
+      const t = String((value as ExcelJS.CellHyperlinkValue).text || '')
+        .replace(/\r?\n/g, ' ')
+        .trim();
+      return { raw: t, type: 's', text: t };
+    }
+  }
+  const s = String(value).replace(/\r?\n/g, ' ').trim();
+  return { raw: s, type: 's', text: s };
+}
+
+async function readWorkbookWithExcelJsFallback(buffer: ArrayBuffer): Promise<XLSX.WorkBook> {
+  const ejWb = new ExcelJS.Workbook();
+  await ejWb.xlsx.load(buffer);
+
+  const SheetNames: string[] = [];
+  const Sheets: Record<string, XLSX.WorkSheet> = {};
+  const is1904 = Boolean(ejWb.properties?.date1904);
+
+  for (const ejWs of ejWb.worksheets) {
+    const name = ejWs.name || `Sheet${SheetNames.length + 1}`;
+    SheetNames.push(name);
+
+    const wsObj: XLSX.WorkSheet = {};
+    const merges: XLSX.Range[] = [];
+
+    const rawMerges = ejWs.model?.merges;
+    if (Array.isArray(rawMerges)) {
+      for (const mRef of rawMerges) {
+        if (typeof mRef !== 'string') continue;
+        try {
+          merges.push(XLSX.utils.decode_range(mRef));
+        } catch {
+          // ignore malformed merge ref
+        }
+      }
+    }
+    if (merges.length > 0) wsObj['!merges'] = merges;
+
+    const colsMeta: XLSX.ColInfo[] = [];
+    if (Array.isArray(ejWs.columns)) {
+      for (let c = 0; c < ejWs.columns.length; c++) {
+        colsMeta[c] = { hidden: Boolean(ejWs.columns[c]?.hidden) };
+      }
+    }
+    if (colsMeta.length > 0) wsObj['!cols'] = colsMeta;
+
+    ejWs.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+      if (rowNumber > MAX_SAFE_GRID_ROWS) return;
+      row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+        if (colNumber > MAX_SAFE_GRID_COLS) return;
+        const addr = XLSX.utils.encode_cell({ r: rowNumber - 1, c: colNumber - 1 });
+        const meta = extractExcelJsCellTextAndMeta(cell.value);
+        const numFmt = typeof cell.numFmt === 'string' ? cell.numFmt : undefined;
+        let w = meta.text;
+        if (meta.type === 'n' && typeof meta.raw === 'number') {
+          w = formatNumberWithExcelMask(meta.raw, numFmt);
+        }
+        wsObj[addr] = {
+          t: meta.type,
+          v: meta.raw as string | number | boolean | Date,
+          w,
+          z: numFmt,
+        };
+      });
+    });
+
+    Sheets[name] = wsObj;
+  }
+
+  return {
+    SheetNames,
+    Sheets,
+    Workbook: {
+      WBProps: {
+        date1904: is1904,
+      },
+    },
+  };
+}
+
+function parseFactoryDcSummaryFromWorkbookObj(
+  wb: XLSX.WorkBook,
   fileName: string,
   fileId: string
 ): FactoryDcWorkbook {
-  const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
   const inferredFactory = inferFactoryNameFromFileName(fileName);
   const workbookYearMatch = fileName.match(/\b(202\d|203\d)\b/);
   const workbookYearHint = workbookYearMatch?.[1] || '';
+  const is1904 = Boolean(wb.Workbook?.WBProps?.date1904);
 
   const sheets: FactoryDcSheetTab[] = [];
   const allSections: FactoryDcSection[] = [];
@@ -877,25 +1207,34 @@ export function parseFactoryDcSummaryWorkbookBuffer(
   const sizeColumnSet = new Set<string>();
   let detectedYear = workbookYearHint;
 
-  for (const sheetName of wb.SheetNames) {
-    const ws = wb.Sheets[sheetName];
-    if (!ws) continue;
+  for (const sheetName of wb.SheetNames || []) {
+    const ws = wb.Sheets?.[sheetName];
+    if (!ws || ws['!type'] === 'chart') continue;
 
-    const { rawGrid, strRows, yearContext } = expandWorksheetGrid(ws, workbookYearHint);
+    const { rawGrid, strRows, yearContext, hiddenCols } = expandWorksheetGrid(
+      ws,
+      workbookYearHint,
+      is1904
+    );
+    if (strRows.length === 0) continue;
+
     const sheetYear = yearContext || workbookYearHint;
     if (!detectedYear && sheetYear) detectedYear = sheetYear;
 
     const sheetFactoryFallback = extractFactoryFromText(sheetName) || inferredFactory;
     const sheetPgFallback = extractPgFromSheetName(sheetName);
 
-    // Collect all header blocks across every row
-    const blocksByRow = new Map<number, DetectedTableBlock[]>();
+    // Collect all header blocks across every row (deduplicating when 2-row merged header advances to row+1)
     const allBlocks: DetectedTableBlock[] = [];
+    const seenBlockKeys = new Set<string>();
     for (let r = 0; r < strRows.length; r++) {
-      const rowBlocks = detectHeaderBlocksOnRow(strRows, r);
-      if (rowBlocks.length > 0) {
-        blocksByRow.set(r, rowBlocks);
-        allBlocks.push(...rowBlocks);
+      const rowBlocks = detectHeaderBlocksOnRow(strRows, r, hiddenCols);
+      for (const blk of rowBlocks) {
+        const blkKey = `${blk.headerRowIndex}::${blk.dcCol}`;
+        if (!seenBlockKeys.has(blkKey)) {
+          seenBlockKeys.add(blkKey);
+          allBlocks.push(blk);
+        }
       }
     }
 
@@ -1112,13 +1451,53 @@ export function parseFactoryDcSummaryWorkbookBuffer(
   };
 }
 
-export function parseSourceDcWorkbookBuffer(
+export function parseFactoryDcSummaryWorkbookBuffer(
   buffer: ArrayBuffer,
   fileName: string,
   fileId: string
+): FactoryDcWorkbook {
+  const wb = readWorkbookSafe(buffer);
+  return parseFactoryDcSummaryFromWorkbookObj(wb, fileName, fileId);
+}
+
+export async function parseFactoryDcSummaryWorkbookBufferAsync(
+  buffer: ArrayBuffer,
+  fileName: string,
+  fileId: string
+): Promise<FactoryDcWorkbook> {
+  const isXlsxLike = /\.xlsx$/i.test(fileName.trim());
+  let primary: FactoryDcWorkbook | null = null;
+  let primaryError: unknown = null;
+
+  try {
+    primary = parseFactoryDcSummaryWorkbookBuffer(buffer, fileName, fileId);
+    if (primary.rows.length > 0 || !isXlsxLike) {
+      return primary;
+    }
+  } catch (err) {
+    primaryError = err;
+    if (!isXlsxLike) throw err;
+  }
+
+  // Fallback to ExcelJS for Excel Online / SharePoint workbooks that use non-standard OOXML structures
+  try {
+    const fallbackWb = await readWorkbookWithExcelJsFallback(buffer);
+    const fallbackParsed = parseFactoryDcSummaryFromWorkbookObj(fallbackWb, fileName, fileId);
+    if (fallbackParsed.rows.length > 0 || !primary) {
+      return fallbackParsed;
+    }
+    return primary;
+  } catch (fallbackErr) {
+    if (primary) return primary;
+    throw (primaryError instanceof Error ? primaryError : fallbackErr);
+  }
+}
+
+function mapParsedWorkbookToSourceRecords(
+  parsed: FactoryDcWorkbook,
+  fileName: string,
+  fileId: string
 ): { records: SourceDcRecord[]; sizeColumns: string[]; yearHint: string } {
-  // Reuse the same intelligent multi-block/merge-aware spreadsheet parser
-  const parsed = parseFactoryDcSummaryWorkbookBuffer(buffer, fileName, fileId);
   const records: SourceDcRecord[] = parsed.rows.map((row, idx) => {
     const cellRefs: Record<string, string> = {
       dc: row.dcCellRef,
@@ -1173,6 +1552,24 @@ export function parseSourceDcWorkbookBuffer(
     sizeColumns: parsed.sizeColumns,
     yearHint: parsed.yearHint,
   };
+}
+
+export function parseSourceDcWorkbookBuffer(
+  buffer: ArrayBuffer,
+  fileName: string,
+  fileId: string
+): { records: SourceDcRecord[]; sizeColumns: string[]; yearHint: string } {
+  const parsed = parseFactoryDcSummaryWorkbookBuffer(buffer, fileName, fileId);
+  return mapParsedWorkbookToSourceRecords(parsed, fileName, fileId);
+}
+
+export async function parseSourceDcWorkbookBufferAsync(
+  buffer: ArrayBuffer,
+  fileName: string,
+  fileId: string
+): Promise<{ records: SourceDcRecord[]; sizeColumns: string[]; yearHint: string }> {
+  const parsed = await parseFactoryDcSummaryWorkbookBufferAsync(buffer, fileName, fileId);
+  return mapParsedWorkbookToSourceRecords(parsed, fileName, fileId);
 }
 
 function normalizeSizeTokenForSuggest(raw: string): string {
