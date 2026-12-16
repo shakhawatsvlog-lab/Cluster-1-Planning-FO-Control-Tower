@@ -79,6 +79,11 @@ import {
 } from './components/ConnectionStatusBadge.tsx';
 import { apiUrl } from './lib/apiBase.ts';
 import {
+  createPlanningWorkbookBlob,
+  createSelectedUpcomingFoWorkbookBlob,
+  triggerXlsxBlobDownload,
+} from './lib/clientXlsxDownload.ts';
+import {
   readStoredAdminToken,
   writeStoredAdminToken,
 } from './lib/adminSession.ts';
@@ -1407,24 +1412,18 @@ export default function App() {
     setExporting(true);
     setBannerMessage(null);
     try {
-      const response = await fetch(apiUrl('/api/export-xlsx'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: buildHeaders(true),
-        body: JSON.stringify({ meta, records, cuttingEntries, referenceDateIso }),
-      });
-      if (!response.ok) {
-        throw new Error(`Export failed (${response.status})`);
-      }
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'Alex_Apparels_Cluster1_Planning_Dashboard.xlsx';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      const blob = await createPlanningWorkbookBlob(
+        meta,
+        records,
+        referenceDateIso,
+        cuttingEntries,
+        {
+          inputStartOffsetDays: siteConfig.inputStartOffsetDays,
+          upcomingFoOffsetDays: siteConfig.upcomingFoOffsetDays,
+          cuttingAlertDays: siteConfig.cuttingAlertDays,
+        }
+      );
+      triggerXlsxBlobDownload(blob, 'Alex_Apparels_Cluster1_Planning_Dashboard.xlsx');
     } catch (err) {
       setBannerMessage(
         err instanceof Error ? err.message : 'Failed to generate .xlsx workbook.'
@@ -1437,30 +1436,19 @@ export default function App() {
   const handleDownloadSelectedFoXlsx = async (selectedIds?: string[]): Promise<boolean> => {
     if (!meta || records.length === 0) return false;
     try {
-      const response = await fetch(apiUrl('/api/export-selected-fo-xlsx'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: buildHeaders(true),
-        body: JSON.stringify({
-          meta,
-          records,
-          cuttingEntries,
-          referenceDateIso,
-          selectedRecordIds: selectedIds,
-        }),
+      const blob = await createSelectedUpcomingFoWorkbookBlob({
+        meta,
+        records,
+        cuttingEntries,
+        referenceDateIso,
+        selectedRecordIds: selectedIds,
+        ruleOptions: {
+          inputStartOffsetDays: siteConfig.inputStartOffsetDays,
+          upcomingFoOffsetDays: siteConfig.upcomingFoOffsetDays,
+          cuttingAlertDays: siteConfig.cuttingAlertDays,
+        },
       });
-      if (!response.ok) {
-        throw new Error(`Export failed (${response.status})`);
-      }
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `Selected_Upcoming_FO_List_${referenceDateIso}.xlsx`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      triggerXlsxBlobDownload(blob, `Selected_Upcoming_FO_List_${referenceDateIso}.xlsx`);
       return true;
     } catch {
       setBannerMessage('Selected Upcoming FO Excel download failed. Please try again.');
@@ -1775,14 +1763,17 @@ export default function App() {
   const handleGetXlsxBlob = async (): Promise<Blob | null> => {
     if (!meta || records.length === 0) return null;
     try {
-      const response = await fetch(apiUrl('/api/export-xlsx'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: buildHeaders(true),
-        body: JSON.stringify({ meta, records, cuttingEntries, referenceDateIso }),
-      });
-      if (!response.ok) return null;
-      return await response.blob();
+      return await createPlanningWorkbookBlob(
+        meta,
+        records,
+        referenceDateIso,
+        cuttingEntries,
+        {
+          inputStartOffsetDays: siteConfig.inputStartOffsetDays,
+          upcomingFoOffsetDays: siteConfig.upcomingFoOffsetDays,
+          cuttingAlertDays: siteConfig.cuttingAlertDays,
+        }
+      );
     } catch {
       return null;
     }

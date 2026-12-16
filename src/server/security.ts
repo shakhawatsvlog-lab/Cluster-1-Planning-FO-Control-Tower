@@ -392,7 +392,11 @@ export function corsMiddleware(): express.RequestHandler {
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Admin-Token');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, X-Admin-Token, Authorization, X-Webhook-Secret, Cache-Control, Pragma'
+        );
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
       } else if (req.method === 'OPTIONS') {
         res.status(403).end();
         return;

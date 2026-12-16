@@ -3,7 +3,11 @@ import { FileSpreadsheet, RefreshCw, WifiOff } from 'lucide-react';
 import { formatDisplayDate } from '../shared/plannerTypes.ts';
 import type { FactoryName, PublicFoNeededResponse } from '../shared/plannerTypes.ts';
 import { apiUrl } from '../lib/apiBase.ts';
-import { isBrowserOffline } from '../lib/syncClient.ts';
+import {
+  createSelectedFoSummaryBoxWorkbookBlob,
+  triggerXlsxBlobDownload,
+} from '../lib/clientXlsxDownload.ts';
+import { isBrowserOffline, isColdStartOrNetworkFailure } from '../lib/syncClient.ts';
 
 interface PublicFoNeededViewProps {
   data: PublicFoNeededResponse | null;
@@ -73,13 +77,38 @@ export function PublicFoNeededView({
   }, [visibleRows]);
 
   const handleDownloadExcel = async () => {
-    if (isOffline || isBrowserOffline()) {
-      setDownloadError('Excel (.xlsx) export requires an active internet connection.');
-      return;
-    }
     setDownloadingXlsx(true);
     setDownloadError(null);
     try {
+      if (data) {
+        const refDate = data.referenceDateIso || new Date().toISOString().slice(0, 10);
+        const masterPlanAsOf =
+          data.meta?.asOfDateRaw ||
+          (data.meta?.asOfDateIso ? formatDisplayDate(data.meta.asOfDateIso) : '—');
+        const blob = await createSelectedFoSummaryBoxWorkbookBlob({
+          masterPlanAsOf,
+          referenceDateIso: refDate,
+          rows: visibleRows.map((r, idx) => ({
+            sl: idx + 1,
+            factory: r.factory,
+            line: r.line,
+            pgNumber: r.pgNumber,
+            style: r.style,
+            issueQty: r.issueQty,
+            status: r.status,
+            foDateNeededIso: r.foDateNeededIso,
+            foStatus: r.foStatus,
+          })),
+        });
+        triggerXlsxBlobDownload(blob, `ALEX_FO_Needed_Checklist_${refDate}.xlsx`);
+        return;
+      }
+
+      if (isOffline || isBrowserOffline()) {
+        setDownloadError('Excel (.xlsx) export requires an active internet connection.');
+        return;
+      }
+
       const query =
         scopeMode === 'SELECTED_FACTORY' && selectedFactory
           ? `?factory=${encodeURIComponent(selectedFactory)}`
@@ -96,20 +125,17 @@ export function PublicFoNeededView({
       const filenameMatch = /filename="?([^";\n]+)"?/i.exec(disposition);
       const filename =
         filenameMatch?.[1] ||
-        `Alpine-Selected-FO-Needed-${data?.referenceDateIso || new Date().toISOString().slice(0, 10)}.xlsx`;
+        `ALEX_FO_Needed_Checklist_${new Date().toISOString().slice(0, 10)}.xlsx`;
 
-      const objectUrl = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+      triggerXlsxBlobDownload(blob, filename);
     } catch (err) {
-      setDownloadError(
-        err instanceof Error ? err.message : 'Unable to download Excel report.'
-      );
+      if (isColdStartOrNetworkFailure(err)) {
+        setDownloadError('Network connection error while downloading Excel report. Please retry.');
+      } else {
+        setDownloadError(
+          err instanceof Error ? err.message : 'Unable to download Excel report.'
+        );
+      }
     } finally {
       setDownloadingXlsx(false);
     }

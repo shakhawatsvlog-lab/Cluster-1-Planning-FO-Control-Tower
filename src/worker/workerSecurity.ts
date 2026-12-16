@@ -447,6 +447,7 @@ export function applyCorsAndSecurityHeaders(
       'Access-Control-Allow-Headers',
       'Content-Type, X-Admin-Token, Authorization, X-Webhook-Secret, Cache-Control, Pragma'
     );
+    headers.set('Access-Control-Expose-Headers', 'Content-Disposition');
     if (request.method.toUpperCase() === 'OPTIONS') {
       headers.set('Access-Control-Max-Age', '86400');
     }

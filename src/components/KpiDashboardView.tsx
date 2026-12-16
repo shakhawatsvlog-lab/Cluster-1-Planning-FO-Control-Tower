@@ -41,8 +41,10 @@ import type { ReminderRecipient } from '../shared/reminderTypes.ts';
 import type { NavTab } from './Sidebar.tsx';
 import { isRecordInDateRange } from './FilterToolbar.tsx';
 import type { DateRangeFilterValue } from './FilterToolbar.tsx';
-import { apiUrl } from '../lib/apiBase.ts';
-import { buildAdminHeaders } from '../lib/adminSession.ts';
+import {
+  createSelectedFoSummaryBoxWorkbookBlob,
+  triggerXlsxBlobDownload,
+} from '../lib/clientXlsxDownload.ts';
 
 type DashboardTabMode = 'recent_fo' | 'all_upcoming' | 'set_running' | 'all_running';
 type PgFoFilterMode = 'recent' | 'all' | 'released';
@@ -706,29 +708,12 @@ export function KpiDashboardView({
         };
       });
 
-      const response = await fetch(apiUrl('/api/export-selected-fo-summary-xlsx'), {
-        method: 'POST',
-        credentials: 'include',
-        headers: buildAdminHeaders(true),
-        body: JSON.stringify({
-          masterPlanAsOf,
-          referenceDateIso,
-          rows: exportRows,
-        }),
+      const blob = await createSelectedFoSummaryBoxWorkbookBlob({
+        masterPlanAsOf,
+        referenceDateIso,
+        rows: exportRows,
       });
-      if (!response.ok) {
-        throw new Error(`Export failed (${response.status})`);
-      }
-
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `ALEX_FO_Needed_Checklist_${referenceDateIso}.xlsx`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      triggerXlsxBlobDownload(blob, `ALEX_FO_Needed_Checklist_${referenceDateIso}.xlsx`);
     } catch {
       setSummaryBoxDownloadError('Failed to download Summary Box Excel file. Please try again.');
     } finally {
