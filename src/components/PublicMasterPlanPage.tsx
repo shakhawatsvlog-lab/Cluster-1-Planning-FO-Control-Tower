@@ -24,6 +24,8 @@ import { PublicFactoryPlanTable } from './PublicFactoryPlanTable.tsx';
 import { PublicFactorySelectorBar } from './PublicFactorySelectorBar.tsx';
 import { PublicFactorySummarySection } from './PublicFactorySummarySection.tsx';
 import { PublicFoNeededView } from './PublicFoNeededView.tsx';
+import { FoFollowupView } from './FoFollowupView.tsx';
+import type { FoFollowupRecord } from '../shared/foFollowupTypes.ts';
 import {
   PublicMasterPlanTabs,
   type PublicMasterPlanTab,
@@ -127,6 +129,12 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
   const [foNeededLoading, setFoNeededLoading] = useState(false);
   const [foNeededError, setFoNeededError] = useState<string | null>(null);
   const [foCachedAtLabel, setFoCachedAtLabel] = useState<string | null>(null);
+
+  // FO Followup Tab State (Read-Only)
+  const [foFollowupItems, setFoFollowupItems] = useState<FoFollowupRecord[]>([]);
+  const [foFollowupLoading, setFoFollowupLoading] = useState(false);
+  const [foFollowupError, setFoFollowupError] = useState<string | null>(null);
+  const [foFollowupLoaded, setFoFollowupLoaded] = useState(false);
 
   // Branded in-app splash screen lifecycle
   const [splashPhase, setSplashPhase] = useState<'showing' | 'fading' | 'done'>('showing');
@@ -871,10 +879,43 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
     void switchToFactory(factory);
   };
 
+  const fetchPublicFoFollowup = useCallback(async () => {
+    setFoFollowupLoading(true);
+    setFoFollowupError(null);
+    try {
+      const res = await fetch(apiUrl('/api/fo-followup'), {
+        credentials: 'omit',
+      });
+      if (!res.ok) {
+        throw new Error(`Unable to load FO Followup (${res.status})`);
+      }
+      const data = (await res.json()) as { ok?: boolean; items?: FoFollowupRecord[] };
+      if (Array.isArray(data.items)) {
+        setFoFollowupItems(data.items);
+      }
+      setFoFollowupLoaded(true);
+    } catch (err) {
+      setFoFollowupError(
+        err instanceof Error ? err.message : 'Unable to load FO Followup records.'
+      );
+    } finally {
+      setFoFollowupLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isBrowserOffline()) {
+      void fetchPublicFoFollowup();
+    }
+  }, [fetchPublicFoFollowup]);
+
   const handleTabChange = (nextTab: PublicMasterPlanTab) => {
     setActiveTab(nextTab);
     if (nextTab === 'fo_needed' && !wakeupActive && !foNeededData && !isBrowserOffline()) {
       void fetchPublicFoNeeded(false);
+    }
+    if (nextTab === 'fo_followup' && !foFollowupLoaded && !isBrowserOffline()) {
+      void fetchPublicFoFollowup();
     }
   };
 
@@ -1084,6 +1125,7 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
         activeTab={activeTab}
         onChangeTab={handleTabChange}
         foNeededCount={foNeededData?.rows.length ?? null}
+        foFollowupCount={foFollowupLoaded ? foFollowupItems.length : null}
       />
 
       {/* Main Content Area */}
@@ -1177,6 +1219,20 @@ export function PublicMasterPlanPage({ onBackToPortal }: PublicMasterPlanPagePro
             isOffline={isOfflineMode}
             cachedAtLabel={foCachedAtLabel ?? lastSyncedAt}
           />
+        ) : activeTab === 'fo_followup' ? (
+          <div id="panel-fo-followup" role="tabpanel" aria-labelledby="tab-fo-followup">
+            <FoFollowupView
+              items={foFollowupItems}
+              loading={foFollowupLoading}
+              error={foFollowupError}
+              referenceDateIso={referenceDateIso}
+              selectedFactoryScope="ALL"
+              readOnly
+              onRefresh={() => void fetchPublicFoFollowup()}
+              onUpdateItem={async () => ({ ok: false, error: 'Read-only view.' })}
+              onDeleteItem={async () => ({ ok: false, error: 'Read-only view.' })}
+            />
+          </div>
         ) : error && !hasOfflineCache ? (
           <div className="ct-surface border-red-200 rounded-2xl p-6 space-y-3">
             <div className="text-sm font-semibold text-red-800">

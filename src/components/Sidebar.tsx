@@ -6,6 +6,7 @@ import {
   ClipboardList,
   Database,
   LayoutDashboard,
+  ListChecks,
   Lock,
   Mail,
   PackageOpen,
@@ -23,6 +24,7 @@ export type NavTab =
   | 'database'
   | 'tracker'
   | 'fo_required'
+  | 'fo_followup'
   | 'action_required'
   | 'reminders'
   | 'control_panel';
@@ -44,6 +46,7 @@ interface SidebarProps {
     cuttingEntries: number;
     foChecklistPending: number;
     foRequired: number;
+    foFollowup: number;
     actionRequired: number;
     planQtyPending: number;
     cuttingAlert10d: number;
@@ -111,6 +114,13 @@ export function Sidebar({
       icon: PackageOpen,
       badgeCount: counts.foRequired,
       badgeTone: 'amber',
+    },
+    {
+      id: 'fo_followup',
+      label: 'FO Followup',
+      icon: ListChecks,
+      badgeCount: counts.foFollowup,
+      badgeTone: 'teal',
     },
     {
       id: 'action_required',

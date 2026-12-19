@@ -45,6 +45,14 @@ import {
   createSelectedFoSummaryBoxWorkbookBlob,
   triggerXlsxBlobDownload,
 } from '../lib/clientXlsxDownload.ts';
+import {
+  FO_FOLLOWUP_CATEGORIES,
+  buildFoFollowupSourceKey,
+  type FoFollowupCategory,
+  type FoFollowupCreateInput,
+  type FoFollowupRecord,
+  type FoFollowupTransferResult,
+} from '../shared/foFollowupTypes.ts';
 
 type DashboardTabMode = 'recent_fo' | 'all_upcoming' | 'set_running' | 'all_running';
 type PgFoFilterMode = 'recent' | 'all' | 'released';
@@ -87,6 +95,11 @@ interface KpiDashboardViewProps {
     selectedRecordIds: string[];
     attachXlsx: boolean;
   }) => Promise<{ ok: boolean; message: string }>;
+  foFollowupItems?: FoFollowupRecord[];
+  onTransferToFoFollowup?: (
+    items: FoFollowupCreateInput[],
+    defaultCategory: FoFollowupCategory
+  ) => Promise<FoFollowupTransferResult>;
   onNavigateTab: (tab: NavTab) => void;
 }
 
@@ -189,6 +202,8 @@ export function KpiDashboardView({
   smtpConfigured,
   smtpSenderEmail,
   onSendSavedFoEmail,
+  foFollowupItems = [],
+  onTransferToFoFollowup,
   onNavigateTab,
 }: KpiDashboardViewProps) {
   const [tabMode, setTabMode] = useState<DashboardTabMode>('recent_fo');
@@ -217,6 +232,16 @@ export function KpiDashboardView({
   const [sendingSavedEmail, setSendingSavedEmail] = useState(false);
   const [downloadingSummaryBoxXlsx, setDownloadingSummaryBoxXlsx] = useState(false);
   const [summaryBoxDownloadError, setSummaryBoxDownloadError] = useState<string | null>(null);
+  const [followupCheckedIds, setFollowupCheckedIds] = useState<string[]>([]);
+  const [followupCategory, setFollowupCategory] = useState<FoFollowupCategory>(
+    'Production Trims / Accessories'
+  );
+  const [transferringFollowup, setTransferringFollowup] = useState(false);
+  const [followupTransferFeedback, setFollowupTransferFeedback] = useState<{
+    ok: boolean;
+    message: string;
+    addedCount: number;
+  } | null>(null);
 
   useEffect(() => {
     setFoOffsetDraft(String(upcomingFoOffsetDays));
@@ -2805,13 +2830,67 @@ export function KpiDashboardView({
       </section>
 
       {/* ADDITIONAL EXCEL-STYLE SUMMARY BOX — SELECTED FO NEEDED CHECKLIST (RUNNING + UPCOMING) */}
+      {(() => {
+        const existingFollowupKeys = new Set(foFollowupItems.map((f) => f.sourceKey));
+        const checkedSet = new Set(followupCheckedIds);
+        const visibleIds = savedBoxRows.map((item) => item.rec.id);
+        const allVisibleChecked =
+          visibleIds.length > 0 && visibleIds.every((id) => checkedSet.has(id));
+        const someVisibleChecked = visibleIds.some((id) => checkedSet.has(id));
+        const selectedForTransfer = savedBoxRows.filter((item) => checkedSet.has(item.rec.id));
+
+        const toggleAllFollowup = (checked: boolean) => {
+          if (checked) {
+            setFollowupCheckedIds(visibleIds);
+          } else {
+            setFollowupCheckedIds([]);
+          }
+        };
+
+        const toggleOneFollowup = (id: string, checked: boolean) => {
+          setFollowupCheckedIds((prev) =>
+            checked ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((x) => x !== id)
+          );
+        };
+
+        const handleAddSelectedToFollowup = async () => {
+          if (!onTransferToFoFollowup || selectedForTransfer.length === 0) return;
+          setTransferringFollowup(true);
+          setFollowupTransferFeedback(null);
+          const payload: FoFollowupCreateInput[] = selectedForTransfer.map((item) => {
+            const rec = item.rec;
+            return {
+              sourceRecordId: rec.id,
+              factory: rec.factory,
+              line: rec.line || '',
+              pgNumber: rec.pgNumber || '—',
+              style: rec.style || '—',
+              issueQty: item.issueQty,
+              orderStage: rec.lifecycleStage === 'Running' ? 'Running' : 'Upcoming',
+              foDateNeededIso: item.foDateNeededIso || null,
+              category: followupCategory,
+            };
+          });
+          const res = await onTransferToFoFollowup(payload, followupCategory);
+          setTransferringFollowup(false);
+          setFollowupTransferFeedback({
+            ok: res.ok,
+            message: res.message,
+            addedCount: res.addedCount,
+          });
+          if (res.ok) {
+            setFollowupCheckedIds([]);
+          }
+        };
+
+        return (
       <section
         id="selected-fo-summary-box"
         aria-label="Alex Apparels Selected FO Needed Checklist Summary"
         className="bg-white border border-slate-300 rounded-xl shadow-sm overflow-hidden"
       >
         {/* Title & Top Summary Header */}
-        <div className="bg-[#0F172A] text-white px-4 py-3 sm:px-5">
+        <div className="bg-[#0F172A] text-white px-4 py-3 sm:px-5 space-y-2.5">
           <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-2.5">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between xl:justify-start gap-2 sm:gap-4">
               <h2 className="text-xs sm:text-sm font-bold tracking-wide uppercase">
@@ -2856,16 +2935,111 @@ export function KpiDashboardView({
               </button>
             </div>
           </div>
+
+          {/* Manual Transfer Controls Bar */}
+          <div className="pt-2 border-t border-slate-700/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-slate-300">
+              <span className="font-semibold text-cyan-200">
+                Manual FO Followup Transfer:
+              </span>
+              <span className="font-mono tabular-nums text-[11px] bg-slate-800 border border-slate-700 px-2 py-0.5 rounded text-slate-100">
+                {selectedForTransfer.length} ticked
+              </span>
+              {!isEditingLocked && onTransferToFoFollowup && (
+                <select
+                  value={followupCategory}
+                  onChange={(e) => setFollowupCategory(e.target.value as FoFollowupCategory)}
+                  aria-label="Category for FO Followup transfer"
+                  className="h-7 px-2 rounded-md bg-slate-800 border border-slate-600 text-slate-100 text-[11px] font-medium focus:outline-none focus:border-cyan-400 cursor-pointer"
+                >
+                  {FO_FOLLOWUP_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleAddSelectedToFollowup}
+                disabled={
+                  isEditingLocked ||
+                  !onTransferToFoFollowup ||
+                  selectedForTransfer.length === 0 ||
+                  transferringFollowup
+                }
+                title={
+                  isEditingLocked
+                    ? 'Sign in as Admin to transfer items to FO Followup'
+                    : selectedForTransfer.length === 0
+                      ? 'Tick one or more checklist rows first'
+                      : 'Transfer selected rows to FO Followup'
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold border border-cyan-400/60 transition-colors cursor-pointer shrink-0"
+              >
+                <ArrowRight className="w-3.5 h-3.5" />
+                <span>
+                  {transferringFollowup
+                    ? 'Adding...'
+                    : selectedForTransfer.length > 0
+                      ? `Add Selected to FO Followup (${selectedForTransfer.length})`
+                      : 'Add Selected to FO Followup'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('fo_followup')}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-cyan-200 border border-slate-600/80 text-xs font-semibold transition-colors cursor-pointer shrink-0"
+              >
+                <span>Open FO Followup ({foFollowupItems.length})</span>
+              </button>
+            </div>
+          </div>
+
+          {followupTransferFeedback && (
+            <div
+              className={`rounded-md px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 border ${
+                followupTransferFeedback.ok
+                  ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-200'
+                  : 'bg-red-950/60 border-red-500/50 text-red-200'
+              }`}
+            >
+              <span>{followupTransferFeedback.message}</span>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('fo_followup')}
+                className="font-semibold underline text-white hover:text-cyan-200 cursor-pointer whitespace-nowrap"
+              >
+                View FO Followup &rarr;
+              </button>
+            </div>
+          )}
+
           {summaryBoxDownloadError && (
-            <p className="mt-2 text-xs text-red-300 font-medium">{summaryBoxDownloadError}</p>
+            <p className="mt-1 text-xs text-red-300 font-medium">{summaryBoxDownloadError}</p>
           )}
         </div>
 
         {/* Compact Excel-Style Responsive Summary Table */}
         <div className="overflow-x-auto bg-white">
-          <table className="w-full min-w-[780px] text-xs border-collapse">
+          <table className="w-full min-w-[840px] text-xs border-collapse">
             <thead>
               <tr className="bg-slate-900 text-white border-b border-slate-700 text-[11px] uppercase tracking-wider">
+                <th className="py-2.5 px-2 text-center font-semibold border-r border-slate-700/80 w-10">
+                  <input
+                    type="checkbox"
+                    checked={allVisibleChecked}
+                    ref={(el) => {
+                      if (el) el.indeterminate = !allVisibleChecked && someVisibleChecked;
+                    }}
+                    disabled={isEditingLocked || visibleIds.length === 0}
+                    onChange={(e) => toggleAllFollowup(e.target.checked)}
+                    aria-label="Select all visible checklist rows for FO Followup"
+                    className="w-3.5 h-3.5 rounded accent-cyan-500 cursor-pointer disabled:opacity-40"
+                  />
+                </th>
                 <th className="py-2.5 px-2.5 text-center font-semibold border-r border-slate-700/80 w-12">
                   SL
                 </th>
@@ -2896,7 +3070,7 @@ export function KpiDashboardView({
               {savedBoxRows.length === 0 ? (
                 <tr className="bg-white">
                   <td
-                    colSpan={8}
+                    colSpan={9}
                     className="py-6 px-4 text-center text-xs text-slate-500 border-b border-slate-200"
                   >
                     No FO items selected yet for the active filter. Tick checkboxes in the{' '}
@@ -2911,12 +3085,33 @@ export function KpiDashboardView({
                   const rec = item.rec;
                   const stageIsRunning = rec.lifecycleStage === 'Running';
                   const foSummaryStatus = getCompactSummaryFoStatus(rec);
+                  const rowSourceKey = buildFoFollowupSourceKey({
+                    sourceRecordId: rec.id,
+                    factory: rec.factory,
+                    line: rec.line || '',
+                    pgNumber: rec.pgNumber || '—',
+                    style: rec.style || '—',
+                  });
+                  const alreadyInFollowup = existingFollowupKeys.has(rowSourceKey);
+                  const isChecked = checkedSet.has(rec.id);
 
                   return (
                     <tr
                       key={`summary-row-${rec.id}`}
-                      className="bg-white hover:bg-slate-50/90 transition-colors"
+                      className={`${
+                        isChecked ? 'bg-cyan-50/70' : 'bg-white'
+                      } hover:bg-slate-50/90 transition-colors`}
                     >
+                      <td className="py-2 px-2 text-center border-r border-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          disabled={isEditingLocked}
+                          onChange={(e) => toggleOneFollowup(rec.id, e.target.checked)}
+                          aria-label={`Select PG ${rec.pgNumber} (${rec.factory}) for FO Followup`}
+                          className="w-3.5 h-3.5 rounded accent-cyan-600 cursor-pointer disabled:opacity-40"
+                        />
+                      </td>
                       <td className="py-2 px-2.5 text-center font-mono tabular-nums text-slate-600 border-r border-slate-200">
                         {idx + 1}
                       </td>
@@ -2925,7 +3120,12 @@ export function KpiDashboardView({
                         <div className="text-[10px] font-normal text-slate-500">{rec.line}</div>
                       </td>
                       <td className="py-2 px-3 font-mono font-bold text-slate-900 border-r border-slate-200 whitespace-nowrap">
-                        {rec.pgNumber}
+                        <div>{rec.pgNumber}</div>
+                        {alreadyInFollowup && (
+                          <span className="inline-block mt-0.5 font-sans text-[10px] font-semibold px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200">
+                            In Followup
+                          </span>
+                        )}
                       </td>
                       <td
                         className="py-2 px-3 text-slate-800 border-r border-slate-200 max-w-[260px] truncate"
@@ -2974,7 +3174,7 @@ export function KpiDashboardView({
             <tfoot>
               <tr className="bg-slate-100 border-t-2 border-slate-300 text-slate-900 font-bold">
                 <td
-                  colSpan={2}
+                  colSpan={3}
                   className="py-2.5 px-3 text-left text-[11px] uppercase tracking-wider border-r border-slate-200"
                 >
                   TOTAL
@@ -3007,6 +3207,8 @@ export function KpiDashboardView({
           </table>
         </div>
       </section>
+        );
+      })()}
     </div>
   );
 }

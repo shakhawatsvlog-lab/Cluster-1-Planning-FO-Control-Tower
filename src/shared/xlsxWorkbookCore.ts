@@ -20,6 +20,11 @@ import type {
   PlanningRecord,
   PlanningRuleOptions,
 } from './plannerTypes.ts';
+import {
+  combineFoFollowupRemarks,
+  computeFoFollowupSummaryStats,
+  type FoFollowupRecord,
+} from './foFollowupTypes.ts';
 
 const COLORS = {
   navyDark: 'FF0F172A',
@@ -1931,3 +1936,223 @@ export async function buildSelectedFoSummaryBoxWorkbookBytes(params: {
   const rawBuffer = await workbook.xlsx.writeBuffer();
   return toUint8Array(rawBuffer);
 }
+
+export async function buildFoFollowupWorkbookBytes(params: {
+  items: FoFollowupRecord[];
+  referenceDateIso: string;
+  activeFilterLabel?: string;
+}): Promise<Uint8Array> {
+  const { items, referenceDateIso, activeFilterLabel = 'All Records' } = params;
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'Alex Apparels Control Tower';
+  workbook.created = new Date();
+
+  const ws = workbook.addWorksheet('FO Followup', {
+    views: [{ state: 'frozen', ySplit: 4 }],
+    pageSetup: {
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0,
+      paperSize: 9, // A4
+      margins: { left: 0.35, right: 0.35, top: 0.45, bottom: 0.45, header: 0.2, footer: 0.2 },
+    },
+  });
+
+  const stats = computeFoFollowupSummaryStats(items);
+
+  // Row 1: Executive Title Banner
+  ws.mergeCells('A1:N1');
+  const titleCell = ws.getCell('A1');
+  titleCell.value = 'ALEX APPARELS — FO FOLLOWUP (TRIMS & ACCESSORIES TRACKING)';
+  titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.navyDark } };
+  titleCell.font = { name: 'Calibri', size: 13, bold: true, color: { argb: COLORS.white } };
+  titleCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+  ws.getRow(1).height = 28;
+
+  // Row 2: Subtitle / Filter Summary
+  ws.mergeCells('A2:N2');
+  const subCell = ws.getCell('A2');
+  subCell.value = `Ref Date: ${referenceDateIso}   |   Filter: ${activeFilterLabel}   |   Total: ${stats.total}   |   Prod Trims: ${stats.productionTrims}   |   Packing Trims: ${stats.packingTrims}   |   Completed: ${stats.fullyCompleted}`;
+  subCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.slateLight } };
+  subCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: COLORS.navyHeader } };
+  subCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
+  ws.getRow(2).height = 21;
+
+  ws.getRow(3).height = 8;
+
+  const headers = [
+    'SL',
+    'Factory',
+    'Line',
+    'PG Number',
+    'Style / Description',
+    'Issue Qty',
+    'Stage',
+    'Category',
+    'Material Receiving Status',
+    'Received Date',
+    'FO Release Status',
+    'FO Release Date',
+    'Remarks',
+    'Last Updated',
+  ];
+  const headerRow = ws.getRow(4);
+  headerRow.values = headers;
+  styleHeaderRow(headerRow, headers.length, COLORS.navyDark);
+
+  let totalIssueQty = 0;
+
+  items.forEach((item, idx) => {
+    const rNum = 5 + idx;
+    const row = ws.getRow(rNum);
+    row.height = 24;
+
+    const qtyVal =
+      typeof item.issueQty === 'number' && Number.isFinite(item.issueQty)
+        ? Math.round(item.issueQty)
+        : null;
+    if (qtyVal !== null) totalIssueQty += qtyVal;
+
+    const matDate = isoToUtcDate(item.materialReceivedDate);
+    const relDate = isoToUtcDate(item.foReleaseDate);
+    const updatedDate = item.updatedAtIso ? isoToUtcDate(item.updatedAtIso.slice(0, 10)) : null;
+
+    row.getCell(1).value = idx + 1;
+    row.getCell(2).value = item.factory;
+    row.getCell(3).value = item.line || '—';
+    row.getCell(4).value = item.pgNumber || '—';
+    row.getCell(5).value = item.style || '—';
+    row.getCell(6).value = qtyVal !== null ? qtyVal : 'Pending';
+    if (qtyVal !== null) row.getCell(6).numFmt = '#,##0';
+    row.getCell(7).value = item.orderStage;
+    row.getCell(8).value = item.category;
+    row.getCell(9).value = item.materialStatus;
+    row.getCell(10).value = matDate ?? '—';
+    if (matDate) row.getCell(10).numFmt = 'dd-mmm-yy';
+    row.getCell(11).value = item.foReleaseStatus;
+    row.getCell(12).value = relDate ?? '—';
+    if (relDate) row.getCell(12).numFmt = 'dd-mmm-yy';
+    row.getCell(13).value = combineFoFollowupRemarks(item) || '—';
+    row.getCell(14).value = updatedDate ?? '—';
+    if (updatedDate) row.getCell(14).numFmt = 'dd-mmm-yy';
+
+    for (let c = 1; c <= headers.length; c++) {
+      const cell = row.getCell(c);
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.white } };
+      cell.border = THIN_BORDER;
+      cell.font = {
+        name: 'Calibri',
+        size: 10,
+        bold: c === 2 || c === 4 || c === 6,
+        color: { argb: COLORS.textPrimary },
+      };
+      cell.alignment = {
+        vertical: 'middle',
+        horizontal:
+          c === 1 || c === 7 || c === 9 || c === 10 || c === 11 || c === 12 || c === 14
+            ? 'center'
+            : c === 6 && qtyVal !== null
+              ? 'right'
+              : c === 6
+                ? 'center'
+                : 'left',
+        wrapText: c === 5 || c === 13,
+      };
+    }
+
+    // Material Receiving Status color coding
+    const matCell = row.getCell(9);
+    if (item.materialStatus === 'Fully Received') {
+      matCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.greenFill } };
+      matCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: COLORS.greenText } };
+    } else if (item.materialStatus === 'Partially Received') {
+      matCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.amberFill } };
+      matCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: COLORS.amberText } };
+    } else {
+      matCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.redFill } };
+      matCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: COLORS.redText } };
+    }
+
+    // FO Release Status color coding
+    const relCell = row.getCell(11);
+    if (item.foReleaseStatus === 'Fully Released') {
+      relCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.greenFill } };
+      relCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: COLORS.greenText } };
+    } else if (item.foReleaseStatus === 'Partially Released') {
+      relCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.amberFill } };
+      relCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: COLORS.amberText } };
+    } else {
+      relCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.redFill } };
+      relCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: COLORS.redText } };
+    }
+
+    // Stage badge color
+    const stageCell = row.getCell(7);
+    stageCell.font = {
+      name: 'Calibri',
+      size: 10,
+      bold: true,
+      color: { argb: item.orderStage === 'Running' ? 'FF3730A3' : 'FF0369A1' },
+    };
+  });
+
+  const dataLastRow = Math.max(4, 4 + items.length);
+  ws.autoFilter = {
+    from: { row: 4, column: 1 },
+    to: { row: dataLastRow, column: headers.length },
+  };
+
+  // Summary Total Row
+  const totRowNum = dataLastRow + 1;
+  const totRow = ws.getRow(totRowNum);
+  totRow.height = 25;
+  totRow.getCell(1).value = 'TOTAL';
+  totRow.getCell(2).value = `${items.length} Items`;
+  totRow.getCell(5).value = 'TOTAL ISSUE QTY';
+  totRow.getCell(6).value =
+    items.length > 0
+      ? { formula: `SUM(F5:F${dataLastRow})`, result: totalIssueQty }
+      : 0;
+  totRow.getCell(6).numFmt = '#,##0';
+  totRow.getCell(9).value = `${stats.materialsFullyReceived} Fully Recv`;
+  totRow.getCell(11).value = `${stats.foFullyReleased} Fully Rel`;
+  totRow.getCell(14).value = `${stats.fullyCompleted} Completed`;
+
+  for (let c = 1; c <= headers.length; c++) {
+    const cell = totRow.getCell(c);
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.slateLight } };
+    cell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: COLORS.navyDark } };
+    cell.border = {
+      top: { style: 'medium', color: { argb: COLORS.navyDark } },
+      left: { style: 'thin', color: { argb: COLORS.slateBorder } },
+      bottom: { style: 'medium', color: { argb: COLORS.navyDark } },
+      right: { style: 'thin', color: { argb: COLORS.slateBorder } },
+    };
+    cell.alignment = {
+      vertical: 'middle',
+      horizontal: c === 5 || c === 6 ? 'right' : c === 1 || c >= 7 ? 'center' : 'left',
+    };
+  }
+
+  ws.columns = [
+    { width: 6 },  // SL
+    { width: 12 }, // Factory
+    { width: 12 }, // Line
+    { width: 14 }, // PG Number
+    { width: 32 }, // Style
+    { width: 14 }, // Issue Qty
+    { width: 12 }, // Stage
+    { width: 28 }, // Category
+    { width: 22 }, // Material Status
+    { width: 15 }, // Received Date
+    { width: 20 }, // FO Release Status
+    { width: 15 }, // FO Release Date
+    { width: 34 }, // Remarks
+    { width: 14 }, // Last Updated
+  ];
+
+  const rawBuffer = await workbook.xlsx.writeBuffer();
+  return toUint8Array(rawBuffer);
+}
+

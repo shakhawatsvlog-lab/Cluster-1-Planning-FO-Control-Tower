@@ -18,6 +18,19 @@ import type {
 } from '../shared/reminderTypes.ts';
 import type { WebsiteControlConfig } from '../shared/controlPanelTypes.ts';
 import {
+  computeFoFollowupSummaryStats,
+  sanitizeFoFollowupCreateInput,
+  sanitizeFoFollowupUpdateInput,
+  type FoFollowupCategory,
+  type FoFollowupMaterialStatus,
+  type FoFollowupOrderStage,
+  type FoFollowupRecord,
+  type FoFollowupReleaseStatus,
+  type FoFollowupSummaryStats,
+  type FoFollowupTransferResult,
+  type SanitizedFoFollowupCreate,
+} from '../shared/foFollowupTypes.ts';
+import {
   appendDeliveryLogToState,
   applyOutputQtyPatchToState,
   applyPackingQtyPatchToState,
@@ -179,6 +192,53 @@ export async function ensureD1Schema(db: D1Database): Promise<void> {
           last_scheduled_factory TEXT,
           updated_at TEXT NOT NULL
         )`
+      ),
+      db.prepare(
+        `CREATE TABLE IF NOT EXISTS fo_followup (
+          id TEXT PRIMARY KEY,
+          source_key TEXT NOT NULL UNIQUE,
+          source_record_id TEXT,
+          factory TEXT NOT NULL,
+          line TEXT NOT NULL DEFAULT '',
+          pg_number TEXT NOT NULL DEFAULT '—',
+          style TEXT NOT NULL,
+          issue_qty INTEGER,
+          order_stage TEXT NOT NULL DEFAULT 'Upcoming' CHECK (order_stage IN ('Running', 'Upcoming')),
+          fo_date_needed_iso TEXT,
+          category TEXT NOT NULL DEFAULT 'Production Trims / Accessories'
+            CHECK (category IN ('Production Trims / Accessories', 'Packing Trims')),
+          material_status TEXT NOT NULL DEFAULT 'Not Received'
+            CHECK (material_status IN ('Not Received', 'Partially Received', 'Fully Received')),
+          material_received_date TEXT,
+          material_remarks TEXT NOT NULL DEFAULT '',
+          fo_release_status TEXT NOT NULL DEFAULT 'Not Released'
+            CHECK (fo_release_status IN ('Not Released', 'Partially Released', 'Fully Released')),
+          fo_release_date TEXT,
+          merchandiser_remarks TEXT NOT NULL DEFAULT '',
+          general_remarks TEXT NOT NULL DEFAULT '',
+          added_at_iso TEXT NOT NULL,
+          updated_at_iso TEXT NOT NULL
+        )`
+      ),
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_fo_followup_factory
+         ON fo_followup (factory)`
+      ),
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_fo_followup_category
+         ON fo_followup (category)`
+      ),
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_fo_followup_material_status
+         ON fo_followup (material_status)`
+      ),
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_fo_followup_release_status
+         ON fo_followup (fo_release_status)`
+      ),
+      db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_fo_followup_updated
+         ON fo_followup (updated_at_iso DESC)`
       ),
     ]);
     // Idempotent migration for existing sync_jobs tables created before target_factory existed
@@ -1359,3 +1419,412 @@ export async function updateSyncSchedulerMetaD1(
     )
     .run();
 }
+
+// ============================================================================
+// FO Followup — Trims & Accessories Tracking (Independent D1 Table)
+// ============================================================================
+
+interface FoFollowupDbRow {
+  id: string;
+  source_key: string;
+  source_record_id: string | null;
+  factory: string;
+  line: string;
+  pg_number: string;
+  style: string;
+  issue_qty: number | null;
+  order_stage: string;
+  fo_date_needed_iso: string | null;
+  category: string;
+  material_status: string;
+  material_received_date: string | null;
+  material_remarks: string;
+  fo_release_status: string;
+  fo_release_date: string | null;
+  merchandiser_remarks: string;
+  general_remarks: string;
+  added_at_iso: string;
+  updated_at_iso: string;
+}
+
+function mapFoFollowupRow(row: FoFollowupDbRow): FoFollowupRecord {
+  const fac = ALLOWED_FACTORIES.includes(row.factory as FactoryName)
+    ? (row.factory as FactoryName)
+    : 'ALEX 1';
+  return {
+    id: row.id,
+    sourceKey: row.source_key,
+    sourceRecordId: row.source_record_id ?? null,
+    factory: fac,
+    line: row.line || '',
+    pgNumber: row.pg_number || '—',
+    style: row.style || '',
+    issueQty: typeof row.issue_qty === 'number' && Number.isFinite(row.issue_qty) ? row.issue_qty : null,
+    orderStage: (row.order_stage === 'Running' ? 'Running' : 'Upcoming') as FoFollowupOrderStage,
+    foDateNeededIso: row.fo_date_needed_iso ?? null,
+    category: (
+      row.category === 'Packing Trims' ? 'Packing Trims' : 'Production Trims / Accessories'
+    ) as FoFollowupCategory,
+    materialStatus: (
+      row.material_status === 'Fully Received' || row.material_status === 'Partially Received'
+        ? row.material_status
+        : 'Not Received'
+    ) as FoFollowupMaterialStatus,
+    materialReceivedDate: row.material_received_date ?? null,
+    materialRemarks: row.material_remarks || '',
+    foReleaseStatus: (
+      row.fo_release_status === 'Fully Released' || row.fo_release_status === 'Partially Released'
+        ? row.fo_release_status
+        : 'Not Released'
+    ) as FoFollowupReleaseStatus,
+    foReleaseDate: row.fo_release_date ?? null,
+    merchandiserRemarks: row.merchandiser_remarks || '',
+    generalRemarks: row.general_remarks || '',
+    addedAtIso: row.added_at_iso,
+    updatedAtIso: row.updated_at_iso,
+  };
+}
+
+function generateFollowupId(): string {
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  return `fof_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+export async function listFoFollowupD1(env: WorkerEnv): Promise<{
+  items: FoFollowupRecord[];
+  summary: FoFollowupSummaryStats;
+}> {
+  await ensureD1Schema(env.DB);
+  const res = await env.DB.prepare(
+    `SELECT id, source_key, source_record_id, factory, line, pg_number, style, issue_qty,
+            order_stage, fo_date_needed_iso, category, material_status, material_received_date,
+            material_remarks, fo_release_status, fo_release_date, merchandiser_remarks,
+            general_remarks, added_at_iso, updated_at_iso
+     FROM fo_followup
+     ORDER BY updated_at_iso DESC, id DESC`
+  ).all<FoFollowupDbRow>();
+  const items = (res.results ?? []).map(mapFoFollowupRow);
+  return {
+    items,
+    summary: computeFoFollowupSummaryStats(items),
+  };
+}
+
+export async function createFoFollowupD1(
+  env: WorkerEnv,
+  raw: unknown
+): Promise<
+  | { ok: true; item: FoFollowupRecord; status: 201 }
+  | { ok: false; error: string; status: 400 | 409 }
+> {
+  const parsed = sanitizeFoFollowupCreateInput(raw);
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.error, status: 400 };
+  }
+  await ensureD1Schema(env.DB);
+
+  const existing = await env.DB.prepare(
+    `SELECT id FROM fo_followup WHERE source_key = ? LIMIT 1`
+  )
+    .bind(parsed.value.sourceKey)
+    .first<{ id: string }>();
+  if (existing) {
+    return {
+      ok: false,
+      error: `PG ${parsed.value.pgNumber} (${parsed.value.factory}) is already in FO Followup.`,
+      status: 409,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const id = generateFollowupId();
+  const v = parsed.value;
+  await env.DB.prepare(
+    `INSERT INTO fo_followup (
+      id, source_key, source_record_id, factory, line, pg_number, style, issue_qty,
+      order_stage, fo_date_needed_iso, category, material_status, material_received_date,
+      material_remarks, fo_release_status, fo_release_date, merchandiser_remarks,
+      general_remarks, added_at_iso, updated_at_iso
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      id,
+      v.sourceKey,
+      v.sourceRecordId,
+      v.factory,
+      v.line,
+      v.pgNumber,
+      v.style,
+      v.issueQty,
+      v.orderStage,
+      v.foDateNeededIso,
+      v.category,
+      v.materialStatus,
+      v.materialReceivedDate,
+      v.materialRemarks,
+      v.foReleaseStatus,
+      v.foReleaseDate,
+      v.merchandiserRemarks,
+      v.generalRemarks,
+      nowIso,
+      nowIso
+    )
+    .run();
+
+  const item: FoFollowupRecord = {
+    id,
+    sourceKey: v.sourceKey,
+    sourceRecordId: v.sourceRecordId,
+    factory: v.factory,
+    line: v.line,
+    pgNumber: v.pgNumber,
+    style: v.style,
+    issueQty: v.issueQty,
+    orderStage: v.orderStage,
+    foDateNeededIso: v.foDateNeededIso,
+    category: v.category,
+    materialStatus: v.materialStatus,
+    materialReceivedDate: v.materialReceivedDate,
+    materialRemarks: v.materialRemarks,
+    foReleaseStatus: v.foReleaseStatus,
+    foReleaseDate: v.foReleaseDate,
+    merchandiserRemarks: v.merchandiserRemarks,
+    generalRemarks: v.generalRemarks,
+    addedAtIso: nowIso,
+    updatedAtIso: nowIso,
+  };
+  return { ok: true, item, status: 201 };
+}
+
+export async function transferFoFollowupD1(
+  env: WorkerEnv,
+  rawItems: unknown,
+  defaultCategory: FoFollowupCategory = 'Production Trims / Accessories'
+): Promise<
+  | { ok: true; result: FoFollowupTransferResult }
+  | { ok: false; error: string; status: 400 }
+> {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    return {
+      ok: false,
+      error: 'Please select at least one item to add to FO Followup.',
+      status: 400,
+    };
+  }
+  if (rawItems.length > 200) {
+    return {
+      ok: false,
+      error: 'Maximum 200 items can be transferred at once.',
+      status: 400,
+    };
+  }
+
+  const sanitizedList: SanitizedFoFollowupCreate[] = [];
+  for (let i = 0; i < rawItems.length; i += 1) {
+    const res = sanitizeFoFollowupCreateInput(rawItems[i], defaultCategory);
+    if (!res.ok) {
+      return { ok: false, error: `Item ${i + 1}: ${res.error}`, status: 400 };
+    }
+    sanitizedList.push(res.value);
+  }
+
+  await ensureD1Schema(env.DB);
+  const existingRows = await env.DB.prepare(
+    `SELECT source_key FROM fo_followup`
+  ).all<{ source_key: string }>();
+  const seenKeys = new Set((existingRows.results ?? []).map((r) => r.source_key));
+
+  const nowIso = new Date().toISOString();
+  const addedItems: FoFollowupRecord[] = [];
+  const skippedSourceKeys: string[] = [];
+  const stmts = [];
+
+  for (const v of sanitizedList) {
+    if (seenKeys.has(v.sourceKey)) {
+      skippedSourceKeys.push(v.sourceKey);
+      continue;
+    }
+    seenKeys.add(v.sourceKey);
+    const id = generateFollowupId();
+    stmts.push(
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO fo_followup (
+          id, source_key, source_record_id, factory, line, pg_number, style, issue_qty,
+          order_stage, fo_date_needed_iso, category, material_status, material_received_date,
+          material_remarks, fo_release_status, fo_release_date, merchandiser_remarks,
+          general_remarks, added_at_iso, updated_at_iso
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        id,
+        v.sourceKey,
+        v.sourceRecordId,
+        v.factory,
+        v.line,
+        v.pgNumber,
+        v.style,
+        v.issueQty,
+        v.orderStage,
+        v.foDateNeededIso,
+        v.category,
+        v.materialStatus,
+        v.materialReceivedDate,
+        v.materialRemarks,
+        v.foReleaseStatus,
+        v.foReleaseDate,
+        v.merchandiserRemarks,
+        v.generalRemarks,
+        nowIso,
+        nowIso
+      )
+    );
+    addedItems.push({
+      id,
+      sourceKey: v.sourceKey,
+      sourceRecordId: v.sourceRecordId,
+      factory: v.factory,
+      line: v.line,
+      pgNumber: v.pgNumber,
+      style: v.style,
+      issueQty: v.issueQty,
+      orderStage: v.orderStage,
+      foDateNeededIso: v.foDateNeededIso,
+      category: v.category,
+      materialStatus: v.materialStatus,
+      materialReceivedDate: v.materialReceivedDate,
+      materialRemarks: v.materialRemarks,
+      foReleaseStatus: v.foReleaseStatus,
+      foReleaseDate: v.foReleaseDate,
+      merchandiserRemarks: v.merchandiserRemarks,
+      generalRemarks: v.generalRemarks,
+      addedAtIso: nowIso,
+      updatedAtIso: nowIso,
+    });
+  }
+
+  if (stmts.length > 0) {
+    // Execute in batches of 50 to stay well within D1 batch limits
+    for (let i = 0; i < stmts.length; i += 50) {
+      await env.DB.batch(stmts.slice(i, i + 50));
+    }
+  }
+
+  const addedCount = addedItems.length;
+  const skippedDuplicateCount = skippedSourceKeys.length;
+  const parts: string[] = [];
+  if (addedCount > 0) {
+    parts.push(`${addedCount} item${addedCount === 1 ? '' : 's'} added to FO Followup`);
+  }
+  if (skippedDuplicateCount > 0) {
+    parts.push(
+      `${skippedDuplicateCount} duplicate${skippedDuplicateCount === 1 ? '' : 's'} skipped`
+    );
+  }
+  const message = parts.length > 0 ? `${parts.join(', ')}.` : 'No items were added.';
+
+  return {
+    ok: true,
+    result: {
+      ok: true,
+      addedCount,
+      skippedDuplicateCount,
+      addedItems,
+      skippedSourceKeys,
+      message,
+    },
+  };
+}
+
+export async function updateFoFollowupD1(
+  env: WorkerEnv,
+  id: string,
+  rawPatch: unknown
+): Promise<
+  | { ok: true; item: FoFollowupRecord }
+  | { ok: false; error: string; status: 400 | 404 }
+> {
+  const cleanId = id.trim();
+  if (!cleanId) {
+    return { ok: false, error: 'Missing followup record ID.', status: 400 };
+  }
+  const parsed = sanitizeFoFollowupUpdateInput(rawPatch);
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.error, status: 400 };
+  }
+
+  await ensureD1Schema(env.DB);
+  const existingRow = await env.DB.prepare(
+    `SELECT id, source_key, source_record_id, factory, line, pg_number, style, issue_qty,
+            order_stage, fo_date_needed_iso, category, material_status, material_received_date,
+            material_remarks, fo_release_status, fo_release_date, merchandiser_remarks,
+            general_remarks, added_at_iso, updated_at_iso
+     FROM fo_followup
+     WHERE id = ?
+     LIMIT 1`
+  )
+    .bind(cleanId)
+    .first<FoFollowupDbRow>();
+
+  if (!existingRow) {
+    return { ok: false, error: 'FO Followup record not found.', status: 404 };
+  }
+
+  const current = mapFoFollowupRow(existingRow);
+  const nowIso = new Date().toISOString();
+  const updated: FoFollowupRecord = {
+    ...current,
+    ...parsed.value,
+    updatedAtIso: nowIso,
+  };
+
+  await env.DB.prepare(
+    `UPDATE fo_followup
+     SET category = ?,
+         material_status = ?,
+         material_received_date = ?,
+         material_remarks = ?,
+         fo_release_status = ?,
+         fo_release_date = ?,
+         merchandiser_remarks = ?,
+         general_remarks = ?,
+         updated_at_iso = ?
+     WHERE id = ?`
+  )
+    .bind(
+      updated.category,
+      updated.materialStatus,
+      updated.materialReceivedDate,
+      updated.materialRemarks,
+      updated.foReleaseStatus,
+      updated.foReleaseDate,
+      updated.merchandiserRemarks,
+      updated.generalRemarks,
+      updated.updatedAtIso,
+      cleanId
+    )
+    .run();
+
+  return { ok: true, item: updated };
+}
+
+export async function deleteFoFollowupD1(
+  env: WorkerEnv,
+  id: string
+): Promise<{ ok: true; deletedId: string } | { ok: false; error: string; status: 400 | 404 }> {
+  const cleanId = id.trim();
+  if (!cleanId) {
+    return { ok: false, error: 'Missing followup record ID.', status: 400 };
+  }
+  await ensureD1Schema(env.DB);
+  const existing = await env.DB.prepare(
+    `SELECT id FROM fo_followup WHERE id = ? LIMIT 1`
+  )
+    .bind(cleanId)
+    .first<{ id: string }>();
+  if (!existing) {
+    return { ok: false, error: 'FO Followup record not found.', status: 404 };
+  }
+  await env.DB.prepare(`DELETE FROM fo_followup WHERE id = ?`).bind(cleanId).run();
+  return { ok: true, deletedId: cleanId };
+}
+

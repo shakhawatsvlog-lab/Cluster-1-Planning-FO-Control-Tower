@@ -5,11 +5,13 @@ import type {
   PlanningRuleOptions,
 } from '../shared/plannerTypes.ts';
 import {
+  buildFoFollowupWorkbookBytes,
   buildPlanningWorkbookBytes,
   buildSelectedFoSummaryBoxWorkbookBytes,
   buildSelectedUpcomingFoWorkbookBytes,
   type SelectedFoSummaryBoxRow,
 } from '../shared/xlsxWorkbookCore.ts';
+import type { FoFollowupRecord } from '../shared/foFollowupTypes.ts';
 
 export const XLSX_MIME_TYPE =
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -67,5 +69,14 @@ export async function createSelectedFoSummaryBoxWorkbookBlob(params: {
   rows: SelectedFoSummaryBoxRow[];
 }): Promise<Blob> {
   const bytes = await buildSelectedFoSummaryBoxWorkbookBytes(params);
+  return bytesToXlsxBlob(bytes);
+}
+
+export async function createFoFollowupWorkbookBlob(params: {
+  items: FoFollowupRecord[];
+  referenceDateIso: string;
+  activeFilterLabel?: string;
+}): Promise<Blob> {
+  const bytes = await buildFoFollowupWorkbookBytes(params);
   return bytesToXlsxBlob(bytes);
 }

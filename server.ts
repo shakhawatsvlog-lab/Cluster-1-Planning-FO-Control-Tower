@@ -63,6 +63,14 @@ import {
   verifyAdminPassword,
 } from './src/server/workspaceStore.ts';
 import {
+  createFoFollowupRecord,
+  deleteFoFollowupRecord,
+  listFoFollowupRecords,
+  transferFoFollowupRecords,
+  updateFoFollowupRecord,
+} from './src/server/foFollowupStore.ts';
+import { isFoFollowupCategory } from './src/shared/foFollowupTypes.ts';
+import {
   convertMasterPlanXlsxToCsv,
   detectFactoryHintFromText,
   importCuttingFileBuffer,
@@ -2272,6 +2280,84 @@ async function startServer() {
             ? 'AI OCR request quota reached. Please try again shortly.'
             : toSafeClientError(error, 'Failed to read DC# slip photo. Please try again.');
       res.status(500).json({ ok: false, error: friendlyError });
+    }
+  });
+
+  // =========================================================================
+  // FO FOLLOWUP — TRIMS & ACCESSORIES TRACKING
+  // =========================================================================
+  app.get('/api/fo-followup', (_req, res) => {
+    try {
+      const data = listFoFollowupRecords();
+      res.json({ ok: true, items: data.items, summary: data.summary });
+    } catch (error) {
+      console.error('GET /api/fo-followup error:', error);
+      res.status(500).json({ ok: false, error: toSafeClientError(error, 'Failed to load FO Followup records.') });
+    }
+  });
+
+  app.post('/api/fo-followup/transfer', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const body = (req.body || {}) as { items?: unknown; defaultCategory?: unknown };
+      const defaultCategory = isFoFollowupCategory(body.defaultCategory)
+        ? body.defaultCategory
+        : 'Production Trims / Accessories';
+      const outcome = transferFoFollowupRecords(body.items, defaultCategory);
+      if (!outcome.ok) {
+        res.status(outcome.status).json({ ok: false, error: outcome.error });
+        return;
+      }
+      const list = listFoFollowupRecords();
+      res.status(200).json({ ...outcome.result, items: list.items, summary: list.summary });
+    } catch (error) {
+      console.error('POST /api/fo-followup/transfer error:', error);
+      res.status(500).json({ ok: false, error: toSafeClientError(error, 'Failed to transfer items to FO Followup.') });
+    }
+  });
+
+  app.post('/api/fo-followup', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const outcome = createFoFollowupRecord(req.body);
+      if (!outcome.ok) {
+        res.status(outcome.status).json({ ok: false, error: outcome.error });
+        return;
+      }
+      res.status(201).json({ ok: true, item: outcome.item });
+    } catch (error) {
+      console.error('POST /api/fo-followup error:', error);
+      res.status(500).json({ ok: false, error: toSafeClientError(error, 'Failed to create FO Followup item.') });
+    }
+  });
+
+  app.patch('/api/fo-followup/:id', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const outcome = updateFoFollowupRecord(req.params.id, req.body);
+      if (!outcome.ok) {
+        res.status(outcome.status).json({ ok: false, error: outcome.error });
+        return;
+      }
+      res.json({ ok: true, item: outcome.item });
+    } catch (error) {
+      console.error('PATCH /api/fo-followup/:id error:', error);
+      res.status(500).json({ ok: false, error: toSafeClientError(error, 'Failed to update FO Followup item.') });
+    }
+  });
+
+  app.delete('/api/fo-followup/:id', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const outcome = deleteFoFollowupRecord(req.params.id);
+      if (!outcome.ok) {
+        res.status(outcome.status).json({ ok: false, error: outcome.error });
+        return;
+      }
+      res.json({ ok: true, deletedId: outcome.deletedId });
+    } catch (error) {
+      console.error('DELETE /api/fo-followup/:id error:', error);
+      res.status(500).json({ ok: false, error: toSafeClientError(error, 'Failed to remove FO Followup item.') });
     }
   });
 

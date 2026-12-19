@@ -48,6 +48,8 @@ import {
   addReminderRecipientD1,
   bootstrapInitialAdminPasswordD1,
   clearPendingOtpD1,
+  createFoFollowupD1,
+  deleteFoFollowupD1,
   deleteReminderRecipientD1,
   getAdminAuthUpdatedAtIsoD1,
   getPendingOtpD1,
@@ -61,13 +63,16 @@ import {
   getWorkspaceStateD1,
   incrementPendingOtpAttemptD1,
   isAdminPasswordConfiguredD1,
+  listFoFollowupD1,
   removeCuttingSheetLinkD1,
   resetPlanningWorkspaceD1,
   restoreWorkspaceSnapshotD1,
   savePendingOtpD1,
   saveStoredSmtpConfigD1,
+  transferFoFollowupD1,
   updateAdminPasswordD1,
   updateCuttingSheetSyncConfigD1,
+  updateFoFollowupD1,
   updatePlanningWorkspaceD1,
   updateRecordsOutputQtyD1,
   updateRecordsPackingQtyD1,
@@ -77,6 +82,7 @@ import {
   upsertFactorySyncScheduleD1,
   verifyAdminPasswordD1,
 } from './d1Store.ts';
+import { isFoFollowupCategory } from '../shared/foFollowupTypes.ts';
 import {
   importCuttingFileBufferWorker,
   runScheduledCuttingSheetCheckWorker,
@@ -3382,6 +3388,138 @@ async function routeWorkerRequest(
             ? 'AI OCR request quota reached. Please try again shortly.'
             : toSafeClientErrorWorker(error, 'Failed to read DC# slip photo. Please try again.');
       return jsonResponse(request, env, { ok: false, error: friendlyError }, 500);
+    }
+  }
+
+  // =========================================================================
+  // FO FOLLOWUP — TRIMS & ACCESSORIES TRACKING (D1)
+  // =========================================================================
+  if (method === 'GET' && path === '/api/fo-followup') {
+    try {
+      const data = await listFoFollowupD1(env);
+      return jsonResponse(request, env, { ok: true, items: data.items, summary: data.summary });
+    } catch (error) {
+      console.error('GET /api/fo-followup error:', error);
+      return jsonResponse(
+        request,
+        env,
+        { ok: false, error: toSafeClientErrorWorker(error, 'Failed to load FO Followup records.') },
+        500
+      );
+    }
+  }
+
+  if (method === 'POST' && path === '/api/fo-followup/transfer') {
+    const authErr = await requireAdminWorker(request, env);
+    if (authErr) return authErr;
+    try {
+      const parsedBody = await readJsonBody(request);
+      if (!parsedBody.ok) {
+        return jsonResponse(request, env, { ok: false, error: parsedBody.error }, parsedBody.status);
+      }
+      const body = (parsedBody.data || {}) as { items?: unknown; defaultCategory?: unknown };
+      const defaultCategory = isFoFollowupCategory(body.defaultCategory)
+        ? body.defaultCategory
+        : 'Production Trims / Accessories';
+      const outcome = await transferFoFollowupD1(env, body.items, defaultCategory);
+      if (!outcome.ok) {
+        return jsonResponse(request, env, { ok: false, error: outcome.error }, outcome.status);
+      }
+      const list = await listFoFollowupD1(env);
+      return jsonResponse(request, env, {
+        ...outcome.result,
+        items: list.items,
+        summary: list.summary,
+      });
+    } catch (error) {
+      console.error('POST /api/fo-followup/transfer error:', error);
+      return jsonResponse(
+        request,
+        env,
+        { ok: false, error: toSafeClientErrorWorker(error, 'Failed to transfer items to FO Followup.') },
+        500
+      );
+    }
+  }
+
+  if (method === 'POST' && path === '/api/fo-followup') {
+    const authErr = await requireAdminWorker(request, env);
+    if (authErr) return authErr;
+    try {
+      const parsedBody = await readJsonBody(request);
+      if (!parsedBody.ok) {
+        return jsonResponse(request, env, { ok: false, error: parsedBody.error }, parsedBody.status);
+      }
+      const outcome = await createFoFollowupD1(env, parsedBody.data);
+      if (!outcome.ok) {
+        return jsonResponse(request, env, { ok: false, error: outcome.error }, outcome.status);
+      }
+      return jsonResponse(request, env, { ok: true, item: outcome.item }, 201);
+    } catch (error) {
+      console.error('POST /api/fo-followup error:', error);
+      return jsonResponse(
+        request,
+        env,
+        { ok: false, error: toSafeClientErrorWorker(error, 'Failed to create FO Followup item.') },
+        500
+      );
+    }
+  }
+
+  const foFollowupIdMatch = path.match(/^\/api\/fo-followup\/([^/]+)$/);
+  if (foFollowupIdMatch && method === 'PATCH') {
+    const authErr = await requireAdminWorker(request, env);
+    if (authErr) return authErr;
+    try {
+      let decodedId = '';
+      try {
+        decodedId = decodeURIComponent(foFollowupIdMatch[1]);
+      } catch {
+        return jsonResponse(request, env, { ok: false, error: 'Invalid record ID.' }, 400);
+      }
+      const parsedBody = await readJsonBody(request);
+      if (!parsedBody.ok) {
+        return jsonResponse(request, env, { ok: false, error: parsedBody.error }, parsedBody.status);
+      }
+      const outcome = await updateFoFollowupD1(env, decodedId, parsedBody.data);
+      if (!outcome.ok) {
+        return jsonResponse(request, env, { ok: false, error: outcome.error }, outcome.status);
+      }
+      return jsonResponse(request, env, { ok: true, item: outcome.item });
+    } catch (error) {
+      console.error('PATCH /api/fo-followup/:id error:', error);
+      return jsonResponse(
+        request,
+        env,
+        { ok: false, error: toSafeClientErrorWorker(error, 'Failed to update FO Followup item.') },
+        500
+      );
+    }
+  }
+
+  if (foFollowupIdMatch && method === 'DELETE') {
+    const authErr = await requireAdminWorker(request, env);
+    if (authErr) return authErr;
+    try {
+      let decodedId = '';
+      try {
+        decodedId = decodeURIComponent(foFollowupIdMatch[1]);
+      } catch {
+        return jsonResponse(request, env, { ok: false, error: 'Invalid record ID.' }, 400);
+      }
+      const outcome = await deleteFoFollowupD1(env, decodedId);
+      if (!outcome.ok) {
+        return jsonResponse(request, env, { ok: false, error: outcome.error }, outcome.status);
+      }
+      return jsonResponse(request, env, { ok: true, deletedId: outcome.deletedId });
+    } catch (error) {
+      console.error('DELETE /api/fo-followup/:id error:', error);
+      return jsonResponse(
+        request,
+        env,
+        { ok: false, error: toSafeClientErrorWorker(error, 'Failed to remove FO Followup item.') },
+        500
+      );
     }
   }
 

@@ -62,6 +62,14 @@ import { ActionListsView } from './components/ActionListsView.tsx';
 import { EmailRemindersView } from './components/EmailRemindersView.tsx';
 import { ControlPanelView } from './components/ControlPanelView.tsx';
 import { FoChecklistView } from './components/FoChecklistView.tsx';
+import { FoFollowupView } from './components/FoFollowupView.tsx';
+import type {
+  FoFollowupCategory,
+  FoFollowupCreateInput,
+  FoFollowupRecord,
+  FoFollowupTransferResult,
+  FoFollowupUpdateInput,
+} from './shared/foFollowupTypes.ts';
 import {
   ShehreenAssistant,
   type ShehreenAction,
@@ -137,6 +145,7 @@ const TAB_TITLES: Record<NavTab, string> = {
   database: 'Master Plan (Line-Wise)',
   tracker: 'Fabric Order Tracker',
   fo_required: 'FO Required List',
+  fo_followup: 'FO Followup — Trims & Accessories Tracking',
   action_required: 'Action Required List',
   reminders: 'Daily Email Reminders & Recipients',
   control_panel: 'Website Control Panel',
@@ -198,6 +207,9 @@ export default function App() {
     DEFAULT_CUTTING_SHEET_CONFIG
   );
   const [productionRows, setProductionRows] = useState<NormalizedProductionRow[]>([]);
+  const [foFollowupItems, setFoFollowupItems] = useState<FoFollowupRecord[]>([]);
+  const [foFollowupLoading, setFoFollowupLoading] = useState(false);
+  const [foFollowupError, setFoFollowupError] = useState<string | null>(null);
   const [adminUnlocked, setAdminUnlocked] = useState(false);
   const [needsInitialSetup, setNeedsInitialSetup] = useState(false);
   const [adminLoginModalOpen, setAdminLoginModalOpen] = useState(false);
@@ -501,6 +513,150 @@ export default function App() {
       setLoading(false);
     }
   }, [buildHeaders, setSessionToken, syncWorkspaceToServer]);
+
+  const loadFoFollowupFromServer = useCallback(async () => {
+    setFoFollowupLoading(true);
+    setFoFollowupError(null);
+    try {
+      const res = await fetch(apiUrl('/api/fo-followup'), {
+        credentials: 'include',
+        headers: buildHeaders(false),
+      });
+      if (!res.ok) {
+        throw new Error(`Server responded with ${res.status}`);
+      }
+      const data = (await res.json()) as { ok?: boolean; items?: FoFollowupRecord[] };
+      if (Array.isArray(data.items)) {
+        setFoFollowupItems(data.items);
+      }
+    } catch (err) {
+      setFoFollowupError(
+        err instanceof Error ? err.message : 'Unable to load FO Followup records.'
+      );
+    } finally {
+      setFoFollowupLoading(false);
+    }
+  }, [buildHeaders]);
+
+  useEffect(() => {
+    void loadFoFollowupFromServer();
+  }, [loadFoFollowupFromServer]);
+
+  const handleTransferToFoFollowup = useCallback(
+    async (
+      items: FoFollowupCreateInput[],
+      defaultCategory: FoFollowupCategory
+    ): Promise<FoFollowupTransferResult> => {
+      try {
+        const res = await fetch(apiUrl('/api/fo-followup/transfer'), {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildHeaders(true),
+          body: JSON.stringify({ items, defaultCategory }),
+        });
+        const data = (await res.json().catch(() => null)) as
+          | (FoFollowupTransferResult & { items?: FoFollowupRecord[]; error?: string })
+          | null;
+        if (!res.ok || !data?.ok) {
+          return {
+            ok: false,
+            addedCount: 0,
+            skippedDuplicateCount: 0,
+            addedItems: [],
+            skippedSourceKeys: [],
+            message: data?.error || `Failed to transfer items (${res.status}).`,
+          };
+        }
+        if (Array.isArray(data.items)) {
+          setFoFollowupItems(data.items);
+        } else {
+          void loadFoFollowupFromServer();
+        }
+        return {
+          ok: true,
+          addedCount: data.addedCount,
+          skippedDuplicateCount: data.skippedDuplicateCount,
+          addedItems: data.addedItems || [],
+          skippedSourceKeys: data.skippedSourceKeys || [],
+          message: data.message,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          addedCount: 0,
+          skippedDuplicateCount: 0,
+          addedItems: [],
+          skippedSourceKeys: [],
+          message:
+            err instanceof Error ? err.message : 'Network error transferring to FO Followup.',
+        };
+      }
+    },
+    [buildHeaders, loadFoFollowupFromServer]
+  );
+
+  const handleUpdateFoFollowup = useCallback(
+    async (
+      id: string,
+      patch: FoFollowupUpdateInput
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch(apiUrl(`/api/fo-followup/${encodeURIComponent(id)}`), {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: buildHeaders(true),
+          body: JSON.stringify(patch),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          item?: FoFollowupRecord;
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.ok || !data.item) {
+          return { ok: false, error: data?.error || `Failed to update (${res.status}).` };
+        }
+        setFoFollowupItems((prev) =>
+          prev
+            .map((r) => (r.id === id ? data.item! : r))
+            .sort((a, b) => (b.updatedAtIso || '').localeCompare(a.updatedAtIso || ''))
+        );
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Network error updating FO Followup.',
+        };
+      }
+    },
+    [buildHeaders]
+  );
+
+  const handleDeleteFoFollowup = useCallback(
+    async (id: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch(apiUrl(`/api/fo-followup/${encodeURIComponent(id)}`), {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: buildHeaders(false),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.ok) {
+          return { ok: false, error: data?.error || `Failed to remove (${res.status}).` };
+        }
+        setFoFollowupItems((prev) => prev.filter((r) => r.id !== id));
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Network error removing FO Followup.',
+        };
+      }
+    },
+    [buildHeaders]
+  );
 
   useEffect(() => {
     if (portalRoute !== 'control_tower') {
@@ -2706,6 +2862,7 @@ export default function App() {
       cuttingEntries: cuttingEntries.length,
       foChecklistPending,
       foRequired: evaluatedAll.filter((r) => r.foRequired).length,
+      foFollowup: foFollowupItems.length,
       actionRequired: evaluatedAll.filter(
         (r) =>
           r.orderStatus !== 'Order Closed' &&
@@ -2721,7 +2878,14 @@ export default function App() {
       ).length,
       activeRecipients: reminders.recipients.filter((r) => r.active).length,
     };
-  }, [evaluatedAll, shortcutSummaries, referenceDateIso, cuttingEntries.length, reminders.recipients]);
+  }, [
+    evaluatedAll,
+    shortcutSummaries,
+    referenceDateIso,
+    cuttingEntries.length,
+    reminders.recipients,
+    foFollowupItems.length,
+  ]);
 
   const handleApplyShehreenAction = useCallback((action: ShehreenAction) => {
     if (
@@ -3042,7 +3206,9 @@ export default function App() {
             </div>
           ) : (
             <>
-              {activeTab !== 'reminders' && activeTab !== 'control_panel' && (
+              {activeTab !== 'reminders' &&
+                activeTab !== 'control_panel' &&
+                activeTab !== 'fo_followup' && (
                 <FilterToolbar
                   isExpanded={filterPanelExpanded}
                   onToggleExpanded={() =>
@@ -3112,6 +3278,8 @@ export default function App() {
                   smtpConfigured={smtpStatus.configured}
                   smtpSenderEmail={smtpStatus.senderEmail}
                   onSendSavedFoEmail={handleSendSavedFoEmail}
+                  foFollowupItems={foFollowupItems}
+                  onTransferToFoFollowup={handleTransferToFoFollowup}
                   onNavigateTab={setActiveTab}
                 />
               )}
@@ -3176,6 +3344,20 @@ export default function App() {
                   records={filteredRecords}
                   dateRangeActive={dateRangeActive}
                   onUpdateRecord={handleUpdateRecord}
+                />
+              )}
+
+              {activeTab === 'fo_followup' && (
+                <FoFollowupView
+                  items={foFollowupItems}
+                  loading={foFollowupLoading}
+                  error={foFollowupError}
+                  referenceDateIso={referenceDateIso}
+                  selectedFactoryScope={selectedFactory}
+                  readOnly={isEditingLocked}
+                  onRefresh={() => void loadFoFollowupFromServer()}
+                  onUpdateItem={handleUpdateFoFollowup}
+                  onDeleteItem={handleDeleteFoFollowup}
                 />
               )}
 
