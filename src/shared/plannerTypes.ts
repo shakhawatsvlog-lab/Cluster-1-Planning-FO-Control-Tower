@@ -415,6 +415,36 @@ export function formatDisplayDate(iso: string | null): string {
   return `${d}-${m}-${y}`;
 }
 
+/**
+ * Returns the current calendar date as YYYY-MM-DD using either the given IANA
+ * timezone (e.g. "Africa/Cairo") or the user's local system calendar date
+ * (avoiding UTC day shifts from toISOString()).
+ */
+export function getCurrentLocalDateIso(timeZone?: string, now: Date = new Date()): string {
+  if (timeZone && timeZone.trim()) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: timeZone.trim(),
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(now);
+      const y = parts.find((p) => p.type === 'year')?.value;
+      const m = parts.find((p) => p.type === 'month')?.value;
+      const d = parts.find((p) => p.type === 'day')?.value;
+      if (y && m && d && /^\d{4}$/.test(y) && /^\d{2}$/.test(m) && /^\d{2}$/.test(d)) {
+        return `${y}-${m}-${d}`;
+      }
+    } catch {
+      // Fall through to local wall-clock calendar date
+    }
+  }
+  const y = String(now.getFullYear());
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export function extractPgNumber(style: string): string {
   const explicitPgNum = /\bPG\s*-?\s*(\d{4,6})\b/i.exec(style);
   if (explicitPgNum) return `PG-${explicitPgNum[1]}`;

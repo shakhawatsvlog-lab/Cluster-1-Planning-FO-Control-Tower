@@ -6,7 +6,7 @@ import type {
   MasterPlanMeta,
   PlanningRecord,
 } from '../shared/plannerTypes.ts';
-import { ALLOWED_FACTORIES } from '../shared/plannerTypes.ts';
+import { ALLOWED_FACTORIES, getCurrentLocalDateIso } from '../shared/plannerTypes.ts';
 import { EMAIL_REGEX } from '../shared/reminderTypes.ts';
 import type {
   RecipientFrequency,
@@ -561,9 +561,11 @@ async function routeWorkerRequest(
         foStatus: r.foStatus,
       }));
 
+      const exportDateIso = getCurrentLocalDateIso(state.reminders?.schedule?.timezone);
       const buffer = await buildSelectedFoSummaryBoxWorkbookBuffer({
         masterPlanAsOf: foData.meta.asOfDateRaw || foData.meta.asOfDateIso || '—',
-        referenceDateIso: foData.referenceDateIso,
+        referenceDateIso: exportDateIso,
+        exportDateIso,
         rows: summaryRows,
       });
 
@@ -572,7 +574,7 @@ async function routeWorkerRequest(
         env,
         buffer,
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        `attachment; filename="ALEX_FO_Needed_Checklist_${foData.referenceDateIso}.xlsx"`
+        `attachment; filename="ALEX_FO_Needed_Checklist_${exportDateIso}.xlsx"`
       );
     } catch (error) {
       console.error('GET /api/public/export-selected-fo-xlsx error:', error);
@@ -3045,12 +3047,14 @@ async function routeWorkerRequest(
     if (denied) return denied;
     try {
       const state = await getWorkspaceStateD1(env);
-      const referenceDateIso = state.referenceDateIso || new Date().toISOString().slice(0, 10);
+      const exportDateIso = getCurrentLocalDateIso(state.reminders?.schedule?.timezone);
+      const referenceDateIso = state.referenceDateIso || exportDateIso;
       const buffer = await buildSelectedUpcomingFoWorkbookBuffer({
         meta: state.meta,
         records: state.records,
         cuttingEntries: state.cuttingEntries,
         referenceDateIso,
+        exportDateIso,
         ruleOptions: {
           inputStartOffsetDays: state.siteConfig.inputStartOffsetDays,
           upcomingFoOffsetDays: state.siteConfig.upcomingFoOffsetDays,
@@ -3062,7 +3066,7 @@ async function routeWorkerRequest(
         env,
         buffer,
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        `attachment; filename="Selected_Upcoming_FO_List_${referenceDateIso}.xlsx"`
+        `attachment; filename="Selected_Upcoming_FO_List_${exportDateIso}.xlsx"`
       );
     } catch (error) {
       console.error('Export selected FO workbook GET failed:', error);
@@ -3098,8 +3102,9 @@ async function routeWorkerRequest(
       const cuttingEntries = Array.isArray(body?.cuttingEntries)
         ? body.cuttingEntries
         : state.cuttingEntries;
+      const exportDateIso = getCurrentLocalDateIso(state.reminders?.schedule?.timezone);
       const referenceDateIso =
-        body?.referenceDateIso || state.referenceDateIso || new Date().toISOString().slice(0, 10);
+        body?.referenceDateIso || state.referenceDateIso || exportDateIso;
       const selectedRecordIds = Array.isArray(body?.selectedRecordIds)
         ? body.selectedRecordIds
         : undefined;
@@ -3109,6 +3114,7 @@ async function routeWorkerRequest(
         records,
         cuttingEntries,
         referenceDateIso,
+        exportDateIso,
         selectedRecordIds,
         ruleOptions: {
           inputStartOffsetDays: state.siteConfig.inputStartOffsetDays,
@@ -3121,7 +3127,7 @@ async function routeWorkerRequest(
         env,
         buffer,
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        `attachment; filename="Selected_Upcoming_FO_List_${referenceDateIso}.xlsx"`
+        `attachment; filename="Selected_Upcoming_FO_List_${exportDateIso}.xlsx"`
       );
     } catch (error) {
       console.error('Export selected FO workbook POST failed:', error);
@@ -3148,10 +3154,6 @@ async function routeWorkerRequest(
         rows?: unknown;
       };
       const state = await getWorkspaceStateD1(env);
-      const rawRef =
-        typeof body?.referenceDateIso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.referenceDateIso)
-          ? body.referenceDateIso
-          : state.referenceDateIso || new Date().toISOString().slice(0, 10);
       const masterPlanAsOf =
         typeof body?.masterPlanAsOf === 'string' && body.masterPlanAsOf.trim()
           ? body.masterPlanAsOf.trim().slice(0, 60)
@@ -3189,9 +3191,11 @@ async function routeWorkerRequest(
         };
       });
 
+      const exportDateIso = getCurrentLocalDateIso(state.reminders?.schedule?.timezone);
       const buffer = await buildSelectedFoSummaryBoxWorkbookBuffer({
         masterPlanAsOf,
-        referenceDateIso: rawRef,
+        referenceDateIso: exportDateIso,
+        exportDateIso,
         rows: sanitizedRows,
       });
 
@@ -3200,7 +3204,7 @@ async function routeWorkerRequest(
         env,
         buffer,
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        `attachment; filename="ALEX_FO_Needed_Checklist_${rawRef}.xlsx"`
+        `attachment; filename="ALEX_FO_Needed_Checklist_${exportDateIso}.xlsx"`
       );
     } catch (error) {
       console.error('Export selected FO summary box POST failed:', error);

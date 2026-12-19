@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { FileSpreadsheet, RefreshCw, WifiOff } from 'lucide-react';
-import { formatDisplayDate } from '../shared/plannerTypes.ts';
+import { formatDisplayDate, getCurrentLocalDateIso } from '../shared/plannerTypes.ts';
 import type { FactoryName, PublicFoNeededResponse } from '../shared/plannerTypes.ts';
 import { apiUrl } from '../lib/apiBase.ts';
 import {
@@ -81,13 +81,14 @@ export function PublicFoNeededView({
     setDownloadError(null);
     try {
       if (data) {
-        const refDate = data.referenceDateIso || new Date().toISOString().slice(0, 10);
+        const downloadDateIso = getCurrentLocalDateIso();
         const masterPlanAsOf =
           data.meta?.asOfDateRaw ||
           (data.meta?.asOfDateIso ? formatDisplayDate(data.meta.asOfDateIso) : '—');
         const blob = await createSelectedFoSummaryBoxWorkbookBlob({
           masterPlanAsOf,
-          referenceDateIso: refDate,
+          referenceDateIso: downloadDateIso,
+          exportDateIso: downloadDateIso,
           rows: visibleRows.map((r, idx) => ({
             sl: idx + 1,
             factory: r.factory,
@@ -100,7 +101,7 @@ export function PublicFoNeededView({
             foStatus: r.foStatus,
           })),
         });
-        triggerXlsxBlobDownload(blob, `ALEX_FO_Needed_Checklist_${refDate}.xlsx`);
+        triggerXlsxBlobDownload(blob, `ALEX_FO_Needed_Checklist_${downloadDateIso}.xlsx`);
         return;
       }
 
@@ -125,7 +126,7 @@ export function PublicFoNeededView({
       const filenameMatch = /filename="?([^";\n]+)"?/i.exec(disposition);
       const filename =
         filenameMatch?.[1] ||
-        `ALEX_FO_Needed_Checklist_${new Date().toISOString().slice(0, 10)}.xlsx`;
+        `ALEX_FO_Needed_Checklist_${getCurrentLocalDateIso()}.xlsx`;
 
       triggerXlsxBlobDownload(blob, filename);
     } catch (err) {

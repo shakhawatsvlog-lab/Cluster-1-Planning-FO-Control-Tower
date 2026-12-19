@@ -10,7 +10,7 @@ import type {
   MasterPlanMeta,
   PlanningRecord,
 } from './src/shared/plannerTypes.ts';
-import { ALLOWED_FACTORIES } from './src/shared/plannerTypes.ts';
+import { ALLOWED_FACTORIES, getCurrentLocalDateIso } from './src/shared/plannerTypes.ts';
 import { EMAIL_REGEX } from './src/shared/reminderTypes.ts';
 import type {
   RecipientFrequency,
@@ -454,9 +454,11 @@ async function startServer() {
         foStatus: r.foStatus,
       }));
 
+      const exportDateIso = getCurrentLocalDateIso(state.reminders?.schedule?.timezone);
       const buffer = await buildSelectedFoSummaryBoxWorkbookBuffer({
         masterPlanAsOf: foData.meta.asOfDateRaw || foData.meta.asOfDateIso || '—',
-        referenceDateIso: foData.referenceDateIso,
+        referenceDateIso: exportDateIso,
+        exportDateIso,
         rows: summaryRows,
       });
 
@@ -466,7 +468,7 @@ async function startServer() {
       );
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="ALEX_FO_Needed_Checklist_${foData.referenceDateIso}.xlsx"`
+        `attachment; filename="ALEX_FO_Needed_Checklist_${exportDateIso}.xlsx"`
       );
       res.send(buffer);
     } catch (error) {
@@ -1999,12 +2001,14 @@ async function startServer() {
     if (!requireAdmin(req, res)) return;
     try {
       const state = getWorkspaceState();
-      const referenceDateIso = state.referenceDateIso || new Date().toISOString().slice(0, 10);
+      const exportDateIso = getCurrentLocalDateIso(state.reminders?.schedule?.timezone);
+      const referenceDateIso = state.referenceDateIso || exportDateIso;
       const buffer = await buildSelectedUpcomingFoWorkbookBuffer({
         meta: state.meta,
         records: state.records,
         cuttingEntries: state.cuttingEntries,
         referenceDateIso,
+        exportDateIso,
         ruleOptions: {
           inputStartOffsetDays: state.siteConfig.inputStartOffsetDays,
           upcomingFoOffsetDays: state.siteConfig.upcomingFoOffsetDays,
@@ -2017,7 +2021,7 @@ async function startServer() {
       );
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="Selected_Upcoming_FO_List_${referenceDateIso}.xlsx"`
+        `attachment; filename="Selected_Upcoming_FO_List_${exportDateIso}.xlsx"`
       );
       res.send(buffer);
     } catch (error) {
@@ -2046,8 +2050,9 @@ async function startServer() {
       const cuttingEntries = Array.isArray(body?.cuttingEntries)
         ? body.cuttingEntries
         : state.cuttingEntries;
+      const exportDateIso = getCurrentLocalDateIso(state.reminders?.schedule?.timezone);
       const referenceDateIso =
-        body?.referenceDateIso || state.referenceDateIso || new Date().toISOString().slice(0, 10);
+        body?.referenceDateIso || state.referenceDateIso || exportDateIso;
       const selectedRecordIds = Array.isArray(body?.selectedRecordIds)
         ? body.selectedRecordIds
         : undefined;
@@ -2057,6 +2062,7 @@ async function startServer() {
         records,
         cuttingEntries,
         referenceDateIso,
+        exportDateIso,
         selectedRecordIds,
         ruleOptions: {
           inputStartOffsetDays: state.siteConfig.inputStartOffsetDays,
@@ -2070,7 +2076,7 @@ async function startServer() {
       );
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="Selected_Upcoming_FO_List_${referenceDateIso}.xlsx"`
+        `attachment; filename="Selected_Upcoming_FO_List_${exportDateIso}.xlsx"`
       );
       res.send(buffer);
     } catch (error) {
@@ -2091,10 +2097,6 @@ async function startServer() {
       };
 
       const state = getWorkspaceState();
-      const rawRef =
-        typeof body?.referenceDateIso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.referenceDateIso)
-          ? body.referenceDateIso
-          : state.referenceDateIso || new Date().toISOString().slice(0, 10);
 
       const masterPlanAsOf =
         typeof body?.masterPlanAsOf === 'string' && body.masterPlanAsOf.trim()
@@ -2134,9 +2136,11 @@ async function startServer() {
         };
       });
 
+      const exportDateIso = getCurrentLocalDateIso(state.reminders?.schedule?.timezone);
       const buffer = await buildSelectedFoSummaryBoxWorkbookBuffer({
         masterPlanAsOf,
-        referenceDateIso: rawRef,
+        referenceDateIso: exportDateIso,
+        exportDateIso,
         rows: sanitizedRows,
       });
 
@@ -2146,7 +2150,7 @@ async function startServer() {
       );
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="ALEX_FO_Needed_Checklist_${rawRef}.xlsx"`
+        `attachment; filename="ALEX_FO_Needed_Checklist_${exportDateIso}.xlsx"`
       );
       res.send(buffer);
     } catch (error) {

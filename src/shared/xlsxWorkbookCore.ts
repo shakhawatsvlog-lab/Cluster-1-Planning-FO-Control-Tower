@@ -9,6 +9,8 @@ import {
   computePgWiseQtySummary,
   diffDaysIso,
   evaluatePlanningRecords,
+  formatDisplayDate,
+  getCurrentLocalDateIso,
   getEffectiveIssueQty,
   isoToUtcDate,
 } from './plannerTypes.ts';
@@ -1262,6 +1264,7 @@ export async function buildSelectedUpcomingFoWorkbookBytes(params: {
   records: PlanningRecord[];
   cuttingEntries?: DailyCuttingEntry[];
   referenceDateIso: string;
+  exportDateIso?: string;
   selectedRecordIds?: string[];
   ruleOptions?: PlanningRuleOptions;
 }): Promise<Uint8Array> {
@@ -1270,6 +1273,7 @@ export async function buildSelectedUpcomingFoWorkbookBytes(params: {
     records,
     cuttingEntries = [],
     referenceDateIso,
+    exportDateIso,
     selectedRecordIds,
     ruleOptions = {},
   } = params;
@@ -1454,9 +1458,11 @@ export async function buildSelectedUpcomingFoWorkbookBytes(params: {
   tCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
   wsMain.getRow(1).height = 30;
 
+  const exportRefDateIso = exportDateIso || getCurrentLocalDateIso();
+  const exportRefDateLabel = formatDisplayDate(exportRefDateIso);
   wsMain.mergeCells('A2:W2');
   const sCell = wsMain.getCell('A2');
-  sCell.value = `Master Plan As Of ${meta.asOfDateRaw}  |  Ref Date: ${referenceDateIso}  |  Selected: ${exportRows.length}  |  Output Start = End + 1D  |  Input Start = End - ${inputOffset}D  |  FO Trigger = Input - ${foOffset}D`;
+  sCell.value = `Master Plan As Of ${meta.asOfDateRaw}  |  Ref Date: ${exportRefDateLabel}  |  Selected: ${exportRows.length}  |  Output Start = End + 1D  |  Input Start = End - ${inputOffset}D  |  FO Trigger = Input - ${foOffset}D`;
   sCell.font = { name: 'Calibri', size: 10, color: { argb: COLORS.textMuted } };
   sCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLORS.slateLight } };
   sCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
@@ -1737,10 +1743,11 @@ export interface SelectedFoSummaryBoxRow {
 
 export async function buildSelectedFoSummaryBoxWorkbookBytes(params: {
   masterPlanAsOf: string;
-  referenceDateIso: string;
+  referenceDateIso?: string;
+  exportDateIso?: string;
   rows: SelectedFoSummaryBoxRow[];
 }): Promise<Uint8Array> {
-  const { masterPlanAsOf, referenceDateIso, rows } = params;
+  const { masterPlanAsOf, referenceDateIso, exportDateIso, rows } = params;
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'Alex Apparels — Cluster 1 Planning Control Tower';
   workbook.created = new Date();
@@ -1760,15 +1767,9 @@ export async function buildSelectedFoSummaryBoxWorkbookBytes(params: {
   titleCell.alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
   ws.getRow(1).height = 28;
 
-  // Row 2: Top Summary Strip
-  const refDateObj = isoToUtcDate(referenceDateIso);
-  const refDateLabel = refDateObj
-    ? `${String(refDateObj.getUTCDate()).padStart(2, '0')}-${
-        ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][
-          refDateObj.getUTCMonth()
-        ]
-      }-${String(refDateObj.getUTCFullYear()).slice(-2)}`
-    : referenceDateIso;
+  // Row 2: Top Summary Strip (uses dynamic download date by default)
+  const resolvedRefIso = exportDateIso || getCurrentLocalDateIso() || referenceDateIso || '';
+  const refDateLabel = formatDisplayDate(resolvedRefIso);
 
   ws.mergeCells('A2:H2');
   const metaCell = ws.getCell('A2');

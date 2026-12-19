@@ -56,6 +56,7 @@ export async function createSelectedUpcomingFoWorkbookBlob(params: {
   records: PlanningRecord[];
   cuttingEntries?: DailyCuttingEntry[];
   referenceDateIso: string;
+  exportDateIso?: string;
   selectedRecordIds?: string[];
   ruleOptions?: PlanningRuleOptions;
 }): Promise<Blob> {
@@ -65,7 +66,8 @@ export async function createSelectedUpcomingFoWorkbookBlob(params: {
 
 export async function createSelectedFoSummaryBoxWorkbookBlob(params: {
   masterPlanAsOf: string;
-  referenceDateIso: string;
+  referenceDateIso?: string;
+  exportDateIso?: string;
   rows: SelectedFoSummaryBoxRow[];
 }): Promise<Blob> {
   const bytes = await buildSelectedFoSummaryBoxWorkbookBytes(params);

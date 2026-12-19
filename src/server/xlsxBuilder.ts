@@ -35,6 +35,7 @@ export async function buildSelectedUpcomingFoWorkbookBuffer(params: {
   records: PlanningRecord[];
   cuttingEntries?: DailyCuttingEntry[];
   referenceDateIso: string;
+  exportDateIso?: string;
   selectedRecordIds?: string[];
   ruleOptions?: PlanningRuleOptions;
 }): Promise<Buffer> {
@@ -44,7 +45,8 @@ export async function buildSelectedUpcomingFoWorkbookBuffer(params: {
 
 export async function buildSelectedFoSummaryBoxWorkbookBuffer(params: {
   masterPlanAsOf: string;
-  referenceDateIso: string;
+  referenceDateIso?: string;
+  exportDateIso?: string;
   rows: SelectedFoSummaryBoxRow[];
 }): Promise<Buffer> {
   const bytes = await buildSelectedFoSummaryBoxWorkbookBytes(params);

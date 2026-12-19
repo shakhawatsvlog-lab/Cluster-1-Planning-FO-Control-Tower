@@ -24,6 +24,7 @@ import {
   computePgWiseQtySummary,
   diffDaysIso,
   formatDisplayDate,
+  getCurrentLocalDateIso,
   getEffectiveIssueQty,
 } from '../shared/plannerTypes.ts';
 import type {
@@ -733,12 +734,14 @@ export function KpiDashboardView({
         };
       });
 
+      const downloadDateIso = getCurrentLocalDateIso();
       const blob = await createSelectedFoSummaryBoxWorkbookBlob({
         masterPlanAsOf,
-        referenceDateIso,
+        referenceDateIso: downloadDateIso,
+        exportDateIso: downloadDateIso,
         rows: exportRows,
       });
-      triggerXlsxBlobDownload(blob, `ALEX_FO_Needed_Checklist_${referenceDateIso}.xlsx`);
+      triggerXlsxBlobDownload(blob, `ALEX_FO_Needed_Checklist_${downloadDateIso}.xlsx`);
     } catch {
       setSummaryBoxDownloadError('Failed to download Summary Box Excel file. Please try again.');
     } finally {

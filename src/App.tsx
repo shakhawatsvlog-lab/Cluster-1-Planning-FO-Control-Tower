@@ -19,6 +19,7 @@ import {
   buildLineShortcutSummaries,
   diffDaysIso,
   evaluatePlanningRecords,
+  getCurrentLocalDateIso,
   parseMasterPlanCsv,
 } from './shared/plannerTypes.ts';
 import type {
@@ -1592,11 +1593,13 @@ export default function App() {
   const handleDownloadSelectedFoXlsx = async (selectedIds?: string[]): Promise<boolean> => {
     if (!meta || records.length === 0) return false;
     try {
+      const downloadDateIso = getCurrentLocalDateIso();
       const blob = await createSelectedUpcomingFoWorkbookBlob({
         meta,
         records,
         cuttingEntries,
         referenceDateIso,
+        exportDateIso: downloadDateIso,
         selectedRecordIds: selectedIds,
         ruleOptions: {
           inputStartOffsetDays: siteConfig.inputStartOffsetDays,
@@ -1604,7 +1607,7 @@ export default function App() {
           cuttingAlertDays: siteConfig.cuttingAlertDays,
         },
       });
-      triggerXlsxBlobDownload(blob, `Selected_Upcoming_FO_List_${referenceDateIso}.xlsx`);
+      triggerXlsxBlobDownload(blob, `Selected_Upcoming_FO_List_${downloadDateIso}.xlsx`);
       return true;
     } catch {
       setBannerMessage('Selected Upcoming FO Excel download failed. Please try again.');
